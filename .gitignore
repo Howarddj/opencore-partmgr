@@ -1,0 +1,7 @@
+*.o
+*.so
+*.efi
+!/dist/*.efi
+test/*.img
+test/vars.fd
+test/__pycache__/

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Arguments</key>
+	<string></string>
+	<key>Auxiliary</key>
+	<false/>
+	<key>Comment</key>
+	<string>Partition Manager (github.com/Howarddj/opencore-partmgr)</string>
+	<key>Enabled</key>
+	<true/>
+	<key>Flavour</key>
+	<string>Auto</string>
+	<key>FullNvramAccess</key>
+	<false/>
+	<key>Name</key>
+	<string>Partition Manager</string>
+	<key>Path</key>
+	<string>PartMgr.efi</string>
+	<key>RealPath</key>
+	<true/>
+	<key>TextMode</key>
+	<true/>
+</dict>
+</plist>

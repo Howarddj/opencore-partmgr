@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""PartMgr.efi in QEMU/OVMF: edit real GPT disks through the UI, then check them with sgdisk, fsck and e2fsck.
+
+  python3 run-tests.py [PartMgr.efi] [OpenCore-x.y.z-RELEASE.zip]
+
+With an OpenCore release zip it also boots OpenCore with PartMgr as a Misc -> Tools entry (the way
+install-into-efi.sh sets it up) and launches it from the picker.
+Needs: qemu-system-x86_64, OVMF, sgdisk, mtools, dosfstools, e2fsprogs, ntfs-3g, btrfs-progs, fdisk, python pexpect + pyte.
+"""
+import os, plistlib, re, shutil, subprocess, sys, tempfile, time, zipfile
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from vm import VM, UP, DOWN, ESC, ENTER, TAB
+
+EFI = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, '..', 'PartMgr.efi'))
+OCZIP = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else None
+BK = '\x08'
+N = FAILS = 0
+
+
+def check(cond, what, detail=''):
+    global N, FAILS
+    N += 1
+    print(('ok    ' if cond else 'FAIL  ') + what)
+    if not cond:
+        FAILS += 1
+        if detail: print('      ' + str(detail).replace('\n', '\n      '))
+
+
+def sh(cmd):
+    return subprocess.run(cmd, shell=True, cwd=HERE, capture_output=True, text=True)
+
+
+def part(img, n):
+    out = sh(f'sgdisk -i {n} {img}').stdout
+    s = int(re.search(r'First sector: (\d+)', out).group(1)); e = int(re.search(r'Last sector: (\d+)', out).group(1))
+    dst = os.path.join(HERE, f'p{n}.img')
+    sh(f'dd if={img} of={dst} bs=512 skip={s} count={e - s + 1} status=none')
+    return dst, out
+
+
+def goto(v, text):
+    for _ in range(6):
+        if text in v.text().split('\n')[1]: return
+        v.keys(TAB)
+    raise RuntimeError('disk not found: ' + text)
+
+
+def sel(v, i):
+    v.keys(*([UP] * 12)); v.keys(*([DOWN] * i))
+
+
+def plain_session():
+    print('== PartMgr.efi as the boot loader, 4 disks (GPT ESP, MBR, blank USB, SATA GPT with fat32/ext4/swap/ntfs/btrfs)')
+    r = sh(f'./mkimg.sh {EFI}'); check(r.returncode == 0, 'test disks built', r.stderr)
+    v = VM(); v.wait_for('OpenCore Partition Manager'); v.pump(quiet=2)
+    t = v.text()
+    check('Disk 1/4' in t, 'all four disks found', t)
+    check('[OC]' in t and '[OpenCore boot disk]' in t, 'the partition it was started from is marked [OC]', t)
+    v.keys('d'); check('Protected' in v.text(), 'deleting the [OC] partition is refused', v.text()); v.keys(ENTER)
+    v.keys('g'); check('Protected' in v.text(), 'replacing the boot disk\'s table is refused', v.text()); v.keys(ENTER)
+
+    goto(v, 'MBR')
+    check('MBRVOL' in v.text() and 'read-only' in v.text(), 'MBR disk listed read-only with its FAT32 label', v.text())
+
+    goto(v, 'TestSSD')
+    t = v.text()
+    for s in ('DATAVOL', 'archroot', 'swp', 'ntfs', 'btrvol', 'unallocated'):
+        check(s in t, f'data disk shows {s}', t)
+    sel(v, 5); v.keys('n'); v.typ(BK * 5 + '100M'); v.keys(ENTER); v.keys(ENTER); v.typ('NewFat'); v.keys(ENTER)
+    v.keys('y'); v.typ('newvol'); v.keys(ENTER)
+    check('fat32*' in v.text() and 'NEWVOL' in v.text(), 'new 100 MiB partition queued with a FAT32 format', v.text())
+    sel(v, 3); v.keys('r'); v.typ('300M'); v.keys(ENTER)
+    check("can't be smaller than 400.0 MiB" in v.text(), 'shrinking below the NTFS file system size is refused', v.text())
+    v.keys(ENTER)
+    sel(v, 2); v.keys('d'); v.keys('y')
+    sel(v, 1); v.keys('r'); v.typ('max'); v.keys(ENTER)
+    check('does not' in v.text(), 'growing ext4 warns that the file system is not grown', v.text()); v.keys('y')
+    check('700.0 MiB' in v.text(), 'ext4 partition grown into the freed space', v.text())
+    sel(v, 3); v.keys('t'); v.typ('10'); v.keys(ENTER)
+    sel(v, 0); v.keys('l'); v.typ(BK * 10 + 'Shared'); v.keys(ENTER)
+    sel(v, 2); v.keys('f'); v.keys('y'); v.typ('winfat'); v.keys(ENTER)
+    v.keys('u'); check('Undone: Format #4' in v.text(), 'undo drops the last operation', v.text())
+    v.keys('f'); v.keys('y'); v.typ('winfat'); v.keys(ENTER)
+    check('6 pending operations' in v.text(), 'six operations pending', v.text())
+    v.keys('a'); check('Apply 6 operations' in v.text(), 'apply lists the operations', v.text())
+    v.keys('y'); v.wait_for('Restart now?'); v.keys('n')
+    check('All operations applied' in v.text() and 'WINFAT' in v.text(), 'applied; the disk is re-read', v.text())
+
+    goto(v, 'QEMU HARDDISK')
+    v.keys('g'); v.keys('y'); v.keys('n'); v.keys(ENTER); v.typ('1'); v.keys(ENTER); v.typ('ESP2'); v.keys(ENTER)
+    v.keys('y'); v.typ('blankesp'); v.keys(ENTER); v.keys('a'); v.keys('y'); v.wait_for('Restart now?'); v.keys('n')
+    check('BLANKESP' in v.text(), 'blank disk: new GPT + EFI System partition + FAT32', v.text())
+    v.keys('q'); v.pump(quiet=2)
+    check('OpenCore Partition Manager' not in v.text(), 'Q returns to the firmware', v.text())
+    v.close()
+
+    print('== checking the written disks')
+    r = sh('sgdisk -v data.img'); check('No problems found' in r.stdout, 'data disk: sgdisk -v finds no problems', r.stdout)
+    t = sh('sgdisk -p data.img').stdout
+    rows = re.findall(r'^\s+(\d+)\s+(\d+)\s+(\d+)\s+\S+ \S+\s+(\w+)\s+(.*)$', t, re.M)
+    want = [('1', '2048', '616447', '0700', 'Shared'), ('2', '616448', '2050047', '8300', 'arch'),
+            ('4', '2050048', '2869247', '0700', 'Windows'), ('5', '2869248', '3278847', '8302', 'btr'),
+            ('6', '3278848', '3483647', '0700', 'NewFat')]
+    check(rows == want, 'data disk: table is exactly what was asked for', t)
+    p, _ = part('data.img', 1); r = sh(f'mtype -i {p} ::/h.txt'); check(r.stdout.strip() == 'hello', 'untouched FAT32 still has its file')
+    p, _ = part('data.img', 2); r = sh(f'e2fsck -fn {p}'); check(r.returncode == 0, 'grown ext4 is clean', r.stdout)
+    r = sh(f'resize2fs {p} && e2fsck -fn {p}'); check(r.returncode == 0, 'resize2fs grows it into the new space', r.stdout + r.stderr)
+    for n, lab in ((4, 'WINFAT'), (6, 'NEWVOL')):
+        p, _ = part('data.img', n); r = sh(f'fsck.vfat -n {p}'); check(r.returncode == 0, f'#{n} FAT32 passes fsck.vfat', r.stdout + r.stderr)
+        r = sh(f'fatlabel {p}'); check(r.stdout.strip() == lab, f'#{n} FAT32 label {lab}', r.stdout)
+    r = sh('sgdisk -v blank.img'); check('No problems found' in r.stdout, 'blank disk: sgdisk -v finds no problems', r.stdout)
+    p, info = part('blank.img', 1)
+    check('C12A7328-F81F-11D2-BA4B-00A0C93EC93B' in info, 'blank disk: partition is an EFI System partition', info)
+    r = sh(f'fsck.vfat -n {p}'); check(r.returncode == 0, 'blank disk: FAT32 passes fsck.vfat', r.stdout + r.stderr)
+    r = sh('fdisk -l blank.img'); check('gpt' in r.stdout, 'blank disk: protective MBR written', r.stdout)
+    for f in os.listdir(HERE):
+        if re.match(r'p\d\.img$', f): os.remove(os.path.join(HERE, f))
+
+
+def opencore_session():
+    print('== inside OpenCore (' + os.path.basename(OCZIP) + '): Misc -> Tools entry, picker, launch, quit')
+    z = zipfile.ZipFile(OCZIP); esp = tempfile.mkdtemp()
+    global OCV
+    OCV = None
+    if 'Utilities/ocvalidate/ocvalidate.linux' in z.namelist():
+        OCV = os.path.join(esp, '..', 'ocvalidate.' + str(os.getpid()))
+        open(OCV, 'wb').write(z.read('Utilities/ocvalidate/ocvalidate.linux')); os.chmod(OCV, 0o755)
+    for src, dst in (('X64/EFI/BOOT/BOOTx64.efi', 'EFI/BOOT/BOOTx64.efi'), ('X64/EFI/OC/OpenCore.efi', 'EFI/OC/OpenCore.efi'),
+                     ('X64/EFI/OC/Drivers/OpenRuntime.efi', 'EFI/OC/Drivers/OpenRuntime.efi')):
+        os.makedirs(os.path.dirname(os.path.join(esp, dst)), exist_ok=True)
+        open(os.path.join(esp, dst), 'wb').write(z.read(src))
+    os.makedirs(os.path.join(esp, 'EFI/OC/Tools')); shutil.copy(EFI, os.path.join(esp, 'EFI/OC/Tools/PartMgr.efi'))
+    c = plistlib.loads(z.read('Docs/Sample.plist'))
+    c['ACPI']['Add'] = []; c['Kernel']['Add'] = []; c['Misc']['Entries'] = []; c['Misc']['Tools'] = []
+    c['UEFI']['Drivers'] = [dict(d, Enabled=True) for d in c['UEFI']['Drivers'] if d.get('Path') == 'OpenRuntime.efi']
+    b = c['Misc']['Boot']; b['PickerMode'] = 'Builtin'; b['ShowPicker'] = True; b['Timeout'] = 0
+    c['Misc']['Security'].update(ScanPolicy=0, Vault='Optional', SecureBootModel='Disabled')
+    c['UEFI']['Output']['TextRenderer'] = 'SystemText'          # so the serial console shows it
+    cp = os.path.join(esp, 'EFI/OC/config.plist'); plistlib.dump(c, open(cp, 'wb'))
+    # the Misc -> Tools entry from the README (the same one osxLOQ's update_config.py writes)
+    c['Misc']['Tools'] = [plistlib.load(open(os.path.join(HERE, '..', 'tools-entry.plist'), 'rb'))]
+    plistlib.dump(c, open(cp, 'wb'))
+    r = sh(f'{OCV} {cp}') if OCV else None
+    if r: check('No issues found' in r.stdout, 'ocvalidate: config with the Tools entry is valid', r.stdout + r.stderr)
+    sh('rm -f boot.img && truncate -s 64M boot.img && sgdisk -o -n 1:2048:0 -t 1:EF00 boot.img')
+    sh(f'truncate -s {128991 * 512} esp.img && mkfs.vfat -F 32 -n OCESP esp.img && mcopy -s -i esp.img {esp}/EFI ::/ && '
+       'dd if=esp.img of=boot.img bs=512 seek=2048 conv=notrunc status=none && rm esp.img')
+    shutil.rmtree(esp)
+    v = VM(extra_disks=False); v.wait_for('Partition Manager', maxwait=180); v.pump(quiet=2)
+    m = re.search(r'(\d)\. Partition Manager', v.text())
+    check(bool(m), 'OpenCore lists "Partition Manager" in its picker', v.text())
+    v.keys(m.group(1) if m else '2'); v.wait_for('OpenCore Partition Manager'); v.pump(quiet=2)
+    check('[OC]' in v.text(), 'launched from OpenCore; OpenCore\'s partition is marked [OC]', v.text())
+    v.keys('q'); v.wait_for('Choose the Operating System', maxwait=60)
+    check(True, 'Q returns to the OpenCore picker')
+    v.close()
+
+
+plain_session()
+if OCZIP: opencore_session()
+print(f'\n{N - FAILS}/{N} passed')
+sys.exit(1 if FAILS else 0)

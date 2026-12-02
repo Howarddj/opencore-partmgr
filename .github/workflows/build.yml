@@ -1,0 +1,66 @@
+name: Build + test
+
+# Builds PartMgr.efi with gnu-efi, drives it in QEMU/OVMF on real GPT disks (checked afterwards with sgdisk, fsck.vfat,
+# e2fsck, resize2fs) and launches it from an OpenCore picker. A pushed tag v* publishes the tested binary as a release.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+env:
+  OC_VERSION: 1.0.8
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gnu-efi qemu-system-x86 ovmf mtools gdisk dosfstools e2fsprogs ntfs-3g btrfs-progs \
+              fdisk python3-pexpect python3-pip >/dev/null
+          pip3 install -q --break-system-packages pyte
+          [ -e /dev/kvm ] && sudo chmod 666 /dev/kvm || true
+      - name: Build
+        run: |
+          make
+          ls -l PartMgr.efi
+          mkdir -p dist && cp PartMgr.efi tools-entry.plist dist/ && (cd dist && sha256sum PartMgr.efi tools-entry.plist > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - name: Cache OpenCore
+        uses: actions/cache@v4
+        with:
+          path: .dl
+          key: opencore-${{ env.OC_VERSION }}
+      - name: Test (QEMU/OVMF + OpenCore ${{ env.OC_VERSION }})
+        run: |
+          mkdir -p .dl; Z=.dl/OpenCore-$OC_VERSION-RELEASE.zip
+          [ -f "$Z" ] || curl -fsSL --retry 3 -o "$Z" https://github.com/acidanthera/OpenCorePkg/releases/download/$OC_VERSION/OpenCore-$OC_VERSION-RELEASE.zip
+          python3 test/run-tests.py dist/PartMgr.efi "$Z" 2>&1 | tee test.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: PartMgr-${{ github.sha }}
+          path: |
+            dist/
+            test.log
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "PartMgr.efi, built and tested by this workflow (gnu-efi on Ubuntu 24.04; QEMU/OVMF + OpenCore $OC_VERSION)."
+            echo
+            echo "Copy \`PartMgr.efi\` to \`EFI/OC/Tools/\` and add \`tools-entry.plist\` to \`Misc -> Tools\` (see the README)."
+            echo
+            echo '```'; cat dist/SHA256SUMS; echo '```'
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/PartMgr.efi dist/tools-entry.plist dist/SHA256SUMS \
+              --title "PartMgr $GITHUB_REF_NAME" --notes-file notes.md
