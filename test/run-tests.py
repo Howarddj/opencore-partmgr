@@ -50,9 +50,15 @@ def sel(v, i):
     v.keys(*([UP] * 12)); v.keys(*([DOWN] * i))
 
 
+SHELL = ''
+if OCZIP:   # OpenCore's UEFI shell runs startup.nsh even where OVMF has no shell of its own
+    SHELL = os.path.join(HERE, 'Shell.efi')
+    open(SHELL, 'wb').write(zipfile.ZipFile(OCZIP).read('X64/EFI/OC/Tools/OpenShell.efi'))
+
+
 def plain_session():
-    print('== PartMgr.efi as the boot loader, 4 disks (GPT ESP, MBR, blank USB, SATA GPT with fat32/ext4/swap/ntfs/btrfs)')
-    r = sh(f'./mkimg.sh {EFI}'); check(r.returncode == 0, 'test disks built', r.stderr)
+    print('== PartMgr.efi started from a UEFI shell (text UI), 4 disks (GPT ESP, MBR, blank USB, SATA GPT with fat32/ext4/swap/ntfs/btrfs)')
+    r = sh(f'SHELLEFI={SHELL} ./mkimg.sh {EFI}'); check(r.returncode == 0, 'test disks built', r.stderr)
     v = VM(); v.wait_for('OpenCore Partition Manager'); v.pump(quiet=2)
     t = v.text()
     check('Disk 1/4' in t, 'all four disks found', t)
@@ -175,7 +181,7 @@ def gui_session():
     print('== the graphical UI (OVMF GOP 1280x800), a USB mouse through OpenCore\'s UsbMouseDxe')
     drv = os.path.join(HERE, 'UsbMouseDxe.efi')
     open(drv, 'wb').write(zipfile.ZipFile(OCZIP).read('X64/EFI/OC/Drivers/UsbMouseDxe.efi'))
-    r = sh(f'PMARGS="" MOUSEDRV={drv} ./mkimg.sh {EFI}'); check(r.returncode == 0, 'test disks built', r.stderr)
+    r = sh(f'PMARGS="" MOUSEDRV={drv} SHELLEFI={SHELL} ./mkimg.sh {EFI}'); check(r.returncode == 0, 'test disks built', r.stderr)
     from PIL import Image
     from vm import MON, QMP
     for f in (MON, QMP):
@@ -203,5 +209,6 @@ def gui_session():
 
 plain_session()
 if OCZIP: gui_session(); opencore_session()
+if SHELL: os.remove(SHELL)
 print(f'\n{N - FAILS}/{N} passed')
 sys.exit(1 if FAILS else 0)

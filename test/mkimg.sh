@@ -12,6 +12,8 @@ rm -f boot.img data.img mbr.img blank.img
 truncate -s 64M boot.img; sgdisk -o -n 1:2048:0 -t 1:EF00 -c 1:EFI boot.img
 truncate -s $(( $(psize boot.img 1) * 512 )) p.img; mkfs.vfat -F 32 -n OCBOOT p.img >/dev/null
 mcopy -i p.img "$EFI" ::/PartMgr.efi
+# a UEFI shell to run startup.nsh (some OVMF builds have none): OpenCore's OpenShell.efi as the fallback boot loader
+if [ -n "${SHELLEFI:-}" ]; then mmd -i p.img ::/EFI ::/EFI/BOOT; mcopy -i p.img "$SHELLEFI" ::/EFI/BOOT/BOOTX64.EFI; fi
 LOAD=""; if [ -n "${MOUSEDRV:-}" ]; then mcopy -i p.img "$MOUSEDRV" ::/Mouse.efi; LOAD='load fs0:\Mouse.efi'; fi
 printf '%s\r\n' 'fs0:' "$LOAD" "\\PartMgr.efi ${PMARGS-text}" > startup.nsh; mcopy -i p.img startup.nsh ::/; rm startup.nsh; put boot.img 1 p.img
 

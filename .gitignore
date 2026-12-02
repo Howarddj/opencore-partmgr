@@ -8,3 +8,4 @@ test/__pycache__/
 fstest
 test/*.png
 test/*.efi
+test/Shell.efi
