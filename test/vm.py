@@ -3,6 +3,7 @@ import os, time, pexpect, pyte
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MON = '/tmp/partmgr-qmon.sock'
+QMP = '/tmp/partmgr-qmp.sock'
 UP, DOWN, RIGHT, LEFT, ESC, ENTER, TAB = '\x1b[A', '\x1b[B', '\x1b[C', '\x1b[D', '\x1b', '\r', '\t'
 
 
@@ -70,3 +71,16 @@ class VM:
         import socket
         s = socket.socket(socket.AF_UNIX); s.connect(MON); s.recv(4096)
         s.send(('screendump %s -f png\n' % os.path.abspath(path)).encode()); time.sleep(1.5); s.close()
+
+    def qmp(self, cmd, args=None):
+        import socket, json
+        s = socket.socket(socket.AF_UNIX); s.connect(QMP); s.recv(65536)
+        s.send(json.dumps({'execute': 'qmp_capabilities'}).encode()); s.recv(65536)
+        s.send(json.dumps({'execute': cmd, 'arguments': args or {}}).encode()); time.sleep(0.2); s.recv(65536); s.close()
+
+    def click(self, x, y, w=1280, h=800):
+        ev = lambda *e: self.qmp('input-send-event', {'events': list(e)})
+        ev({'type': 'abs', 'data': {'axis': 'x', 'value': x * 32767 // (w - 1)}}, {'type': 'abs', 'data': {'axis': 'y', 'value': y * 32767 // (h - 1)}})
+        time.sleep(0.5)
+        ev({'type': 'btn', 'data': {'down': True, 'button': 'left'}}); time.sleep(0.3)
+        ev({'type': 'btn', 'data': {'down': False, 'button': 'left'}}); time.sleep(1.5)

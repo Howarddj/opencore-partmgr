@@ -74,16 +74,22 @@ def plain_session():
     check("can't be smaller than 400.0 MiB" in v.text(), 'shrinking below the NTFS file system size is refused', v.text())
     v.keys(ENTER)
     sel(v, 2); v.keys('d'); v.keys('y')
-    sel(v, 1); v.keys('r'); v.typ('max'); v.keys(ENTER)
-    check('does not' in v.text(), 'growing ext4 warns that the file system is not grown', v.text()); v.keys('y')
-    check('700.0 MiB' in v.text(), 'ext4 partition grown into the freed space', v.text())
+    sel(v, 1); v.keys('r')
+    check('ext4 file system is resized with it' in v.text(), 'ext4 can be resized with its partition', v.text())
+    v.typ('max'); v.keys(ENTER)
+    check('700.0 MiB' in v.text() and 'with its ext4' in v.text(), 'ext4 partition (and file system) grown into the freed space', v.text())
     sel(v, 3); v.keys('t'); v.typ('10'); v.keys(ENTER)
     sel(v, 0); v.keys('l'); v.typ(BK * 10 + 'Shared'); v.keys(ENTER)
     sel(v, 2); v.keys('f'); v.keys('y'); v.typ('winfat'); v.keys(ENTER)
     v.keys('u'); check('Undone: Format #4' in v.text(), 'undo drops the last operation', v.text())
     v.keys('f'); v.keys('y'); v.typ('winfat'); v.keys(ENTER)
-    check('6 pending operations' in v.text(), 'six operations pending', v.text())
-    v.keys('a'); check('Apply 6 operations' in v.text(), 'apply lists the operations', v.text())
+    sel(v, 0); v.keys('r')
+    m = re.search(r'New size: from ([0-9.]+ MiB) to', v.text())
+    check(bool(m) and 'fat32 file system is resized with it' in v.text(), 'FAT32 offers a shrink with its file system', v.text())
+    v.typ(m.group(1).replace(' MiB', 'M') if m else '280M'); v.keys(ENTER)
+    check('Shrinking moves data' in v.text(), 'shrinking warns about power loss', v.text()); v.keys('y')
+    check('7 pending operations' in v.text(), 'seven operations pending', v.text())
+    v.keys('a'); check('Apply 7 operations' in v.text(), 'apply lists the operations', v.text())
     v.keys('y'); v.wait_for('Restart now?'); v.keys('n')
     check('All operations applied' in v.text() and 'WINFAT' in v.text(), 'applied; the disk is re-read', v.text())
 
@@ -99,13 +105,19 @@ def plain_session():
     r = sh('sgdisk -v data.img'); check('No problems found' in r.stdout, 'data disk: sgdisk -v finds no problems', r.stdout)
     t = sh('sgdisk -p data.img').stdout
     rows = re.findall(r'^\s+(\d+)\s+(\d+)\s+(\d+)\s+\S+ \S+\s+(\w+)\s+(.*)$', t, re.M)
-    want = [('1', '2048', '616447', '0700', 'Shared'), ('2', '616448', '2050047', '8300', 'arch'),
+    want = [('2', '616448', '2050047', '8300', 'arch'),
             ('4', '2050048', '2869247', '0700', 'Windows'), ('5', '2869248', '3278847', '8302', 'btr'),
             ('6', '3278848', '3483647', '0700', 'NewFat')]
-    check(rows == want, 'data disk: table is exactly what was asked for', t)
-    p, _ = part('data.img', 1); r = sh(f'mtype -i {p} ::/h.txt'); check(r.stdout.strip() == 'hello', 'untouched FAT32 still has its file')
+    check(rows[1:] == want and rows[0][0] == '1' and rows[0][1] == '2048' and int(rows[0][2]) < 616447 and rows[0][4] == 'Shared',
+          'data disk: table is exactly what was asked for', t)
+    p, info = part('data.img', 1); r = sh(f'fsck.vfat -n {p}'); check(r.returncode == 0, 'shrunk FAT32 passes fsck.vfat', r.stdout + r.stderr)
+    r = sh(f'mtype -i {p} ::/h.txt'); check(r.stdout.strip() == 'hello', 'shrunk FAT32 still has its file', r.stdout + r.stderr)
+    b = open(p, 'rb').read(512); tot = int.from_bytes(b[32:36], 'little') * int.from_bytes(b[11:13], 'little')
+    check(tot == os.path.getsize(p), 'FAT32 file system now exactly fills its partition', (tot, os.path.getsize(p)))
     p, _ = part('data.img', 2); r = sh(f'e2fsck -fn {p}'); check(r.returncode == 0, 'grown ext4 is clean', r.stdout)
-    r = sh(f'resize2fs {p} && e2fsck -fn {p}'); check(r.returncode == 0, 'resize2fs grows it into the new space', r.stdout + r.stderr)
+    r = sh(f'dumpe2fs -h {p}'); bc = re.search(r'Block count:\s+(\d+)', r.stdout); bsz = re.search(r'Block size:\s+(\d+)', r.stdout)
+    check(bc and int(bc.group(1)) * int(bsz.group(1)) == os.path.getsize(p), 'ext4 file system now fills its grown partition', r.stdout[:300])
+    r = sh(f'debugfs -R "cat /docs/readme.txt" {p}'); check('ext4 test file' in r.stdout, 'ext4 still has its files', r.stdout + r.stderr)
     for n, lab in ((4, 'WINFAT'), (6, 'NEWVOL')):
         p, _ = part('data.img', n); r = sh(f'fsck.vfat -n {p}'); check(r.returncode == 0, f'#{n} FAT32 passes fsck.vfat', r.stdout + r.stderr)
         r = sh(f'fatlabel {p}'); check(r.stdout.strip() == lab, f'#{n} FAT32 label {lab}', r.stdout)
@@ -139,7 +151,8 @@ def opencore_session():
     c['UEFI']['Output']['TextRenderer'] = 'SystemText'          # so the serial console shows it
     cp = os.path.join(esp, 'EFI/OC/config.plist'); plistlib.dump(c, open(cp, 'wb'))
     # the Misc -> Tools entry from the README (the same one osxLOQ's update_config.py writes)
-    c['Misc']['Tools'] = [plistlib.load(open(os.path.join(HERE, '..', 'tools-entry.plist'), 'rb'))]
+    entry = plistlib.load(open(os.path.join(HERE, '..', 'tools-entry.plist'), 'rb'))
+    c['Misc']['Tools'] = [dict(entry, Arguments='text')]             # text UI, so the serial console shows it
     plistlib.dump(c, open(cp, 'wb'))
     r = sh(f'{OCV} {cp}') if OCV else None
     if r: check('No issues found' in r.stdout, 'ocvalidate: config with the Tools entry is valid', r.stdout + r.stderr)
@@ -158,7 +171,37 @@ def opencore_session():
     v.close()
 
 
+def gui_session():
+    print('== the graphical UI (OVMF GOP 1280x800), a USB mouse through OpenCore\'s UsbMouseDxe')
+    drv = os.path.join(HERE, 'UsbMouseDxe.efi')
+    open(drv, 'wb').write(zipfile.ZipFile(OCZIP).read('X64/EFI/OC/Drivers/UsbMouseDxe.efi'))
+    r = sh(f'PMARGS="" MOUSEDRV={drv} ./mkimg.sh {EFI}'); check(r.returncode == 0, 'test disks built', r.stderr)
+    from PIL import Image
+    from vm import MON, QMP
+    for f in (MON, QMP):
+        if os.path.exists(f): os.remove(f)
+    v = VM(extra=['-vga', 'std', '-monitor', 'unix:' + MON + ',server,nowait', '-qmp', 'unix:' + QMP + ',server,nowait', '-device', 'usb-mouse'])
+    time.sleep(35)
+    px = lambda img, x, y: Image.open(img).convert('RGB').getpixel((x, y))
+    near = lambda a, b: all(abs(p - q) < 24 for p, q in zip(a, b))
+    shot = os.path.join(HERE, 'gui1.png'); v.shot(shot)
+    check(near(px(shot, 30, 61), (0x0A, 0x84, 0xFF)), 'GUI drawn: the current disk tab is highlighted', px(shot, 30, 61))
+    check(near(px(shot, 100, 720), (0x1C, 0x1C, 0x1E)), 'GUI drawn: theme background', px(shot, 100, 720))
+    ev = lambda *e: v.qmp('input-send-event', {'events': list(e)})
+    dx, dy = (526 - 640) * 4 // 3, (200 - 400) * 4 // 3          # the pointer starts mid-screen; 0.75 px per mouse count
+    for _ in range(6): ev({'type': 'rel', 'data': {'axis': 'x', 'value': dx // 6}}, {'type': 'rel', 'data': {'axis': 'y', 'value': dy // 6}}); time.sleep(0.15)
+    time.sleep(0.6)
+    ev({'type': 'btn', 'data': {'down': True, 'button': 'left'}}); time.sleep(0.25); ev({'type': 'btn', 'data': {'down': False, 'button': 'left'}}); time.sleep(2)
+    shot2 = os.path.join(HERE, 'gui2.png'); v.shot(shot2)
+    a = px(shot2, 100, 720)
+    check(a[0] < 0x16 and near(px(shot2, 330, 320), (0x2C, 0x2C, 0x2E)), 'clicking Info with the mouse opens the Info dialog over a dimmed screen', (a, px(shot2, 330, 320)))
+    v.keys(ENTER); time.sleep(1.5); v.keys('q'); v.pump(quiet=3)
+    check('FS0:' in v.text() or 'Shell>' in v.text(), 'Q leaves the GUI and returns to the shell', v.text()[-400:])
+    v.close()
+    for f in (shot, shot2, drv): os.remove(f)
+
+
 plain_session()
-if OCZIP: opencore_session()
+if OCZIP: gui_session(); opencore_session()
 print(f'\n{N - FAILS}/{N} passed')
 sys.exit(1 if FAILS else 0)

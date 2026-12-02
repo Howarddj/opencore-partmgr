@@ -21,7 +21,7 @@ defaults:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 75
     permissions:
       contents: write
     steps:
@@ -30,7 +30,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq gnu-efi qemu-system-x86 ovmf mtools gdisk dosfstools e2fsprogs ntfs-3g btrfs-progs \
-              fdisk python3-pexpect python3-pip >/dev/null
+              fdisk python3-pexpect python3-pil python3-pip >/dev/null
           pip3 install -q --break-system-packages pyte
           [ -e /dev/kvm ] && sudo chmod 666 /dev/kvm || true
       - name: Build
@@ -39,6 +39,12 @@ jobs:
           ls -l PartMgr.efi
           mkdir -p dist && cp PartMgr.efi tools-entry.plist dist/ && (cd dist && sha256sum PartMgr.efi tools-entry.plist > SHA256SUMS)
           cat dist/SHA256SUMS
+      - name: File-system resizers, natively against real images
+        run: |
+          gcc -DFS_HOST -I. -O1 -g -Wall -fsanitize=address,undefined -o fstest test/fstest.c fat32.c ext4.c fsutil.c
+          export FSTEST=$PWD/fstest MTOOLS_SKIP_CHECK=1
+          python3 test/fsfuzz.py fat32 16 ${{ github.run_number }} 2>&1 | tee fsfuzz.log
+          sudo -E python3 test/fsfuzz.py ext4 18 ${{ github.run_number }} 2>&1 | tee -a fsfuzz.log
       - name: Cache OpenCore
         uses: actions/cache@v4
         with:
@@ -56,6 +62,7 @@ jobs:
           path: |
             dist/
             test.log
+            fsfuzz.log
       - name: Release
         if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')
         env:

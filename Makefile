@@ -10,10 +10,11 @@ LDS  = $(firstword $(wildcard $(EFILIB)/elf_x86_64_efi.lds $(EFILIB)/gnuefi/elf_
 PartMgr.efi: PartMgr.so
 	objcopy -j .text -j .sdata -j .data -j .rodata -j .dynamic -j .dynsym -j .rel -j .rela -j '.rel.*' -j '.rela.*' \
 	        -j .reloc --target efi-app-x86_64 --subsystem=10 $< $@
-PartMgr.so: PartMgr.o
-	ld -nostdlib -znocombreloc -shared -Bsymbolic -T $(LDS) $(CRT0) $< -o $@ -L$(EFILIB) -L$(EFILIB)/gnuefi -lgnuefi -lefi
-PartMgr.o: PartMgr.c
+OBJS = PartMgr.o gui.o fat32.o ext4.o fsutil.o
+PartMgr.so: $(OBJS)
+	ld -nostdlib -znocombreloc -shared -Bsymbolic -T $(LDS) $(CRT0) $(OBJS) -o $@ -L$(EFILIB) -L$(EFILIB)/gnuefi -lgnuefi -lefi
+%.o: %.c fs.h ui.h font.h
 	gcc $(CFLAGS) -c $< -o $@
 clean:
-	rm -f PartMgr.o PartMgr.so PartMgr.efi
+	rm -f *.o PartMgr.so PartMgr.efi
 .PHONY: clean

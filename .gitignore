@@ -5,3 +5,6 @@
 test/*.img
 test/vars.fd
 test/__pycache__/
+fstest
+test/*.png
+test/*.efi

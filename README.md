@@ -1,19 +1,12 @@
 # opencore-partmgr: a partition manager inside OpenCore
 
-A small GParted-style partition editor that runs from the OpenCore picker, so you can fix partitions before any OS
-starts. It's one 100 KB UEFI app in `EFI/OC/Tools`: nothing else goes on the ESP.
+A GParted-style partition editor that runs from the OpenCore picker, so you can fix partitions before any OS starts:
+create, delete, retype, rename, format and **resize partitions together with their FAT32 or ext2/3/4 file systems**.
+It's one ~225 KB UEFI app in `EFI/OC/Tools`; nothing else goes on the ESP.
 
+![The main screen](docs/main.png)
 
-```
- OpenCore Partition Manager 1.0                                          Disk 1/2 (Tab: next)
- NVMe  476.9 GiB   GPT  512-byte sectors  [OpenCore boot disk]
- [| fat32 |            apfs 300.0 GiB            |      ext4 150.0 GiB      |.....]
-  #  Name          FS       Label        Size       Used       Flags / type
-  1  EFI           fat32    EFI          300.0 MiB  41.2 MiB   EFI System [OC]
-  2                apfs                  300.0 GiB             Apple APFS
-  3  arch          ext4     archroot     150.0 GiB  61.5 GiB   Linux filesystem
-     unallocated                         26.6 GiB
-```
+![Resizing an ext4 partition with its file system](docs/resize.png)
 
 **What it does**
 - Every disk the firmware sees (NVMe, SATA, USB, SD), with a layout bar and a list: GPT name, file system, label,
@@ -22,19 +15,35 @@ starts. It's one 100 KB UEFI app in `EFI/OC/Tools`: nothing else goes on the ESP
 - **N** new partition in free space (1 MiB aligned; size like `20G`, `50%`, `max`; 15 common types), optionally
   formatted FAT32. **D** delete. **R** resize. **T** type. **L** GPT name. **F** format FAT32. **G** new empty GPT.
   **I** details (GUIDs, sectors, attributes).
+- **Resizing with the file system** for FAT32 and ext2/3/4: grow, or shrink down to what the files need. When
+  shrinking, data past the new end is moved first (ext4: data, extent trees, inodes and directory entries; FAT32:
+  clusters, chains and directory entries). Growing FAT32 enlarges its FAT if it has to. The dialog shows the smallest
+  and largest size the file system allows.
 - Like GParted, nothing is written until **A**pply. Changes are queued, **U** undoes the last one, and Apply lists
-  them all before writing. It writes the primary and backup GPT with correct CRCs. If one copy is damaged, it loads
-  the other and Apply repairs both.
+  them all before writing. File systems that shrink are shrunk before the partition table is written; ones that grow
+  are grown after it. It writes the primary and backup GPT with correct CRCs. If one copy is damaged, it loads the
+  other and Apply repairs both.
+- **Graphical UI** with mouse/trackpad support, sized for HiDPI panels (2x above 1900x1150), or a text UI (the
+  `text` argument, or when there's no graphics). Every action has a key.
+
+**Mouse / trackpad**: it uses whatever pointer the firmware offers. Many firmwares have none; OpenCore ships
+`UsbMouseDxe.efi` and `Ps2MouseDxe.efi` (add them to `UEFI -> Drivers`). I2C laptop trackpads usually have no UEFI
+driver: use the keyboard. Help (**H**) shows which pointer it found.
 
 **What it won't do (by design)**
-- **Resize file systems or move partitions.** Resizing keeps the start. A partition can only shrink down to the size
-  of the file system inside it, which it reads from the file system's own header. So shrink the file system first
-  from its own OS (`diskutil apfs resizeContainer disk0s2 200g`, `resize2fs`, Windows Disk Management), then the
-  partition here. After growing a partition, grow its file system from its OS too
-  (`diskutil apfs resizeContainer disk0s2 0`, `resize2fs`, Disk Management → Extend).
+- **Resize other file systems, or move partitions.** Resizing keeps the start. APFS, HFS+, NTFS, btrfs and XFS
+  partitions can only shrink down to the size of the file system inside (read from its header), so shrink the file
+  system from its own OS first (`diskutil apfs resizeContainer disk0s2 200g`, Windows Disk Management, ...). After
+  growing one of those, grow the file system from its OS (`diskutil apfs resizeContainer disk0s2 0`, ...).
+- **Resize an unclean file system.** ext4 that needs journal recovery, has orphan inodes or errors, or uses
+  bigalloc / meta_bg / inline_data / ea_inode / mmp / an external journal, and FAT32 marked dirty, are refused with
+  the reason (run `e2fsck -f` / `fsck.vfat` first).
 - **Touch OpenCore's own partition.** Any partition holding `EFI/OC/OpenCore.efi` (and the one it was launched from)
   is marked `[OC]` and can't be deleted, resized, retyped or formatted. That disk can't get a new GPT either.
 - **Edit MBR disks.** They are shown read-only. **G** replaces the table with a new GPT.
+
+**Power loss**: a shrink moves data and then rewrites the file system's metadata. Data goes to free space first, but a
+power cut while the metadata is being written can damage that file system. Keep backups.
 
 After Apply it offers to restart, because the firmware and OpenCore only see the new layout after a reboot.
 
@@ -53,7 +62,8 @@ After Apply it offers to restart, because the firmware and OpenCore only see the
    | Flavour | Auto |
    | RealPath | **true**, so it knows which partition OpenCore runs from |
    | TextMode | **true** |
-   | Arguments / Comment | empty / anything |
+   | Arguments | empty; `text` for the text UI, `nomouse` to ignore pointers |
+   | Comment | anything |
    | FullNvramAccess | false |
 
 3. Reboot and pick **Partition Manager**. `ocvalidate` accepts the entry.
@@ -64,13 +74,28 @@ After Apply it offers to restart, because the firmware and OpenCore only see the
 
 ```sh
 sudo pacman -S gnu-efi        # Debian/Ubuntu: apt install gnu-efi
-make                          # → PartMgr.efi
-python3 test/run-tests.py PartMgr.efi OpenCore-1.0.8-RELEASE.zip   # QEMU/OVMF + sgdisk/fsck checks
+make                          # -> PartMgr.efi
+python3 test/run-tests.py PartMgr.efi OpenCore-1.0.8-RELEASE.zip    # QEMU/OVMF end to end
+
+# the file-system code, natively, against real images (same fat32.c / ext4.c as the .efi)
+gcc -DFS_HOST -I. -O1 -fsanitize=address,undefined -o /tmp/fstest test/fstest.c fat32.c ext4.c fsutil.c
+MTOOLS_SKIP_CHECK=1 python3 test/fsfuzz.py fat32 20      # mkfs.vfat + mtools, fsck.vfat + byte-for-byte compare
+sudo python3 test/fsfuzz.py ext4 18                      # filled by the kernel (loop mount), e2fsck + full compare
 ```
 
-The tests boot it in QEMU with four disks: a GPT disk with FAT32/ext4/swap/NTFS/btrfs, an MBR disk, a blank USB
-disk and the ESP. They drive the UI over the serial console: create + format, delete, grow, retype, rename, undo,
-apply, a new GPT. Then they check the disks with `sgdisk -v`, `fsck.vfat`, `e2fsck` and `resize2fs`, and launch it
-from a real OpenCore 1.0.8 picker. CI runs them on every push, and publishing a `v*` release attaches the binary CI built and tested. Test deps: qemu-system-x86, ovmf, mtools, gdisk, dosfstools, e2fsprogs, ntfs-3g, btrfs-progs, fdisk, python pexpect + pyte.
+- **run-tests.py** boots it in QEMU with four disks (a GPT disk with FAT32/ext4/swap/NTFS/btrfs, an MBR disk, a blank
+  USB disk, the ESP) and drives the text UI over the serial console: create + format, delete, grow ext4 with its file
+  system, shrink FAT32 with its file system, retype, rename, undo, apply, a new GPT; then checks the disks with
+  `sgdisk -v`, `fsck.vfat`, `e2fsck`, `dumpe2fs` and the files. It clicks through the graphical UI with a USB mouse
+  (OpenCore's `UsbMouseDxe`) and checks the screen, and launches it from a real OpenCore 1.0.8 picker.
+- **fsfuzz.py** runs random rounds of shrink-to-minimum, random shrinks and grows (including ones that need a bigger
+  FAT32 FAT or consume ext4's reserved GDT blocks). ext4 covers 9 layouts: default ext4, orphan_file, uninit_bg
+  without metadata_csum, 1 KiB blocks, no 64bit/flex_bg, 128-byte inodes, few inodes, ext3 and ext2; the kernel fills
+  them with fragmented files, deep extent trees (holes, unwritten extents), xattrs, hard links, symlinks, hashed
+  directories. Every round must pass fsck and match every file's contents, mode, size, links, xattrs and targets.
 
-MIT licence.
+CI runs all of it on every push; publishing a `v*` release attaches the binary CI built and tested. Test deps:
+qemu-system-x86, ovmf, mtools, gdisk, dosfstools, e2fsprogs, ntfs-3g, btrfs-progs, fdisk, python pexpect, pyte, pillow.
+
+The font is DejaVu Sans (Bitstream Vera licence, `fonts/LICENSE-DejaVu`), rasterised by `tools/mkfont.py` into
+`font.h`. Everything else: MIT licence.
