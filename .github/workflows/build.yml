@@ -1,8 +1,8 @@
 name: Build + test
 
 # Builds PartMgr.efi with gnu-efi, drives it in QEMU/OVMF on real GPT disks (checked afterwards with sgdisk, fsck.vfat,
-# e2fsck, resize2fs) and launches it from an OpenCore picker. Publishing a release whose tag starts with v (GitHub web
-# UI or API) builds that tag, tests it and attaches the tested binary to the release.
+# e2fsck, resize2fs) and launches it from an OpenCore picker. A push to main whose VERSION (PartMgr.c) has no release yet
+# publishes v<VERSION> with the tested binary; publishing a v* release by hand attaches the tested binary to it.
 on:
   push:
     branches: [main]
@@ -64,17 +64,26 @@ jobs:
             test.log
             fsfuzz.log
       - name: Release
-        if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')
+        if: github.event_name == 'release' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          VER=$(sed -n 's/^#define VERSION L"\(.*\)"/\1/p' PartMgr.c)
           {
-            echo "PartMgr.efi, built and tested by this workflow (gnu-efi on Ubuntu 24.04; QEMU/OVMF + OpenCore $OC_VERSION)."
+            echo "PartMgr.efi $VER, built and tested by this workflow (gnu-efi on Ubuntu 24.04; native file-system rounds,"
+            echo "QEMU/OVMF end to end, OpenCore $OC_VERSION)."
             echo
             echo "Copy \`PartMgr.efi\` to \`EFI/OC/Tools/\` and add \`tools-entry.plist\` to \`Misc -> Tools\` (see the README)."
             echo
             echo '```'; cat dist/SHA256SUMS; echo '```'
           } > notes.md
-          TAG=${{ github.event.release.tag_name }}
-          gh release upload "$TAG" dist/PartMgr.efi dist/tools-entry.plist dist/SHA256SUMS --clobber
-          gh release edit "$TAG" --notes-file notes.md
+          if [ "${{ github.event_name }}" = release ]; then
+            TAG=${{ github.event.release.tag_name }}
+            gh release upload "$TAG" dist/PartMgr.efi dist/tools-entry.plist dist/SHA256SUMS --clobber
+            gh release edit "$TAG" --notes-file notes.md
+          elif gh release view "v$VER" >/dev/null 2>&1; then
+            echo "v$VER is already released"
+          else
+            gh release create "v$VER" dist/PartMgr.efi dist/tools-entry.plist dist/SHA256SUMS --target "$GITHUB_SHA" \
+                --title "PartMgr $VER" --notes-file notes.md
+          fi

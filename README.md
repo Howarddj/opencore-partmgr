@@ -94,7 +94,8 @@ sudo python3 test/fsfuzz.py ext4 18                      # filled by the kernel 
   them with fragmented files, deep extent trees (holes, unwritten extents), xattrs, hard links, symlinks, hashed
   directories. Every round must pass fsck and match every file's contents, mode, size, links, xattrs and targets.
 
-CI runs all of it on every push; publishing a `v*` release attaches the binary CI built and tested. Test deps:
+CI runs all of it on every push. When `VERSION` in `PartMgr.c` changes on `main` and the tests pass, CI publishes
+`v<VERSION>` with the binary it built and tested. Test deps:
 qemu-system-x86, ovmf, mtools, gdisk, dosfstools, e2fsprogs, ntfs-3g, btrfs-progs, fdisk, python pexpect, pyte, pillow.
 
 The font is DejaVu Sans (Bitstream Vera licence, `fonts/LICENSE-DejaVu`), rasterised by `tools/mkfont.py` into
