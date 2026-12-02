@@ -10,7 +10,7 @@ Needs: qemu-system-x86_64, OVMF, sgdisk, mtools, dosfstools, e2fsprogs, ntfs-3g,
 import os, plistlib, re, shutil, subprocess, sys, tempfile, time, zipfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from vm import VM, UP, DOWN, ESC, ENTER, TAB
+from vm import VM, UP, DOWN, LEFT, ESC, ENTER, TAB
 
 EFI = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, '..', 'PartMgr.efi'))
 OCZIP = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else None
@@ -194,15 +194,41 @@ def gui_session():
     check(near(px(shot, 30, 61), (0x0A, 0x84, 0xFF)), 'GUI drawn: the current disk tab is highlighted', px(shot, 30, 61))
     check(near(px(shot, 100, 720), (0x1C, 0x1C, 0x1E)), 'GUI drawn: theme background', px(shot, 100, 720))
     ev = lambda *e: v.qmp('input-send-event', {'events': list(e)})
-    dx, dy = (526 - 640) * 4 // 3, (200 - 400) * 4 // 3          # the pointer starts mid-screen; 0.75 px per mouse count
-    for _ in range(6): ev({'type': 'rel', 'data': {'axis': 'x', 'value': dx // 6}}, {'type': 'rel', 'data': {'axis': 'y', 'value': dy // 6}}); time.sleep(0.15)
-    time.sleep(0.6)
-    ev({'type': 'btn', 'data': {'down': True, 'button': 'left'}}); time.sleep(0.25); ev({'type': 'btn', 'data': {'down': False, 'button': 'left'}}); time.sleep(2)
+    pos = [640, 400]                                               # the pointer starts mid-screen; 0.75 px per mouse count
+    def moveto(x, y, steps=6):
+        dx, dy = (x - pos[0]) * 4 // 3, (y - pos[1]) * 4 // 3
+        for _ in range(steps): ev({'type': 'rel', 'data': {'axis': 'x', 'value': dx // steps}}, {'type': 'rel', 'data': {'axis': 'y', 'value': dy // steps}}); time.sleep(0.15)
+        pos[0] += (dx // steps * steps) * 3 // 4; pos[1] += (dy // steps * steps) * 3 // 4
+        time.sleep(0.6)
+    btn = lambda down: ev({'type': 'btn', 'data': {'down': down, 'button': 'left'}})
+    moveto(688, 203); btn(True); time.sleep(0.25); btn(False); time.sleep(2)   # the Info button
     shot2 = os.path.join(HERE, 'gui2.png'); v.shot(shot2)
     a = px(shot2, 100, 720)
     check(a[0] < 0x16 and near(px(shot2, 330, 320), (0x2C, 0x2C, 0x2E)), 'clicking Info with the mouse opens the Info dialog over a dimmed screen', (a, px(shot2, 330, 320)))
-    v.keys(ENTER); time.sleep(1.5); v.keys('q'); v.pump(quiet=3)
+    v.keys(ENTER); time.sleep(1.5)
+    # drag the end of the ext4 partition on the SATA disk to the left: a resize, with the shrink warning
+    v.keys(LEFT); time.sleep(1.5); v.keys(DOWN); time.sleep(1.5)
+    moveto(503, 145); btn(True); time.sleep(0.5); moveto(380, 150, 10); time.sleep(1)
+    shot3 = os.path.join(HERE, 'gui3.png'); v.shot(shot3)
+    check(near(px(shot3, 217, 184), (0x0A, 0x84, 0xFF)), 'dragging the handle shows the new size', px(shot3, 217, 184))
+    btn(False); time.sleep(5); v.keys('y'); time.sleep(2)
+    shot4 = os.path.join(HERE, 'gui4.png'); v.shot(shot4)
+    check(near(px(shot4, 1180, 203), (0x0A, 0x84, 0xFF)) and near(px(shot4, 443, 135), (0x2C, 0x2C, 0x2E)),
+          'releasing it queues the resize (Apply is lit, free space after the partition)', (px(shot4, 1180, 203), px(shot4, 443, 135)))
+    v.keys('u'); time.sleep(1.5); v.keys('q'); v.pump(quiet=3)
     check('FS0:' in v.text() or 'Shell>' in v.text(), 'Q leaves the GUI and returns to the shell', v.text()[-400:])
+    v.close()
+    for f in (shot3, shot4): os.remove(f)
+    # the light theme
+    r = sh(f'PMARGS="theme=light" MOUSEDRV={drv} SHELLEFI={SHELL} ./mkimg.sh {EFI}'); check(r.returncode == 0, 'test disks built', r.stderr)
+    for f in (MON, QMP):
+        if os.path.exists(f): os.remove(f)
+    v = VM(extra=['-vga', 'std', '-monitor', 'unix:' + MON + ',server,nowait', '-qmp', 'unix:' + QMP + ',server,nowait'])
+    time.sleep(35)
+    shot5 = os.path.join(HERE, 'gui5.png'); v.shot(shot5)
+    check(near(px(shot5, 100, 720), (0xFF, 0xFF, 0xFF)) and near(px(shot5, 10, 790), (0xF2, 0xF2, 0xF7)), 'theme=light: the light palette', (px(shot5, 100, 720), px(shot5, 10, 790)))
+    v.keys('q'); v.pump(quiet=3)
+    os.remove(shot5)
     v.close()
     for f in (shot, shot2, drv): os.remove(f)
 

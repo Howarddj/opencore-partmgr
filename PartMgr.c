@@ -15,7 +15,7 @@
 #include "fs.h"
 #include "ui.h"
 
-#define VERSION L"1.1"
+#define VERSION L"1.2"
 #define MAXDISK 16
 #define MAXOPS  48
 #define MAXROWS 300
@@ -83,7 +83,7 @@ enum { K_NONE, K_GPT, K_MBR, K_BADGPT };
 
 typedef struct {
     EFI_HANDLE H; EFI_BLOCK_IO *Bio; EFI_DISK_IO *Dio; UINT32 Mid;
-    UINT32 Bs; UINT64 NBlk; BOOLEAN Ro, BootDisk;
+    UINT32 Bs; UINT64 NBlk; BOOLEAN Ro, BootDisk; UINT8 Bus;   /* DK_* */
     CHAR16 Name[64], Status[96];
     UINT8 Kind; BOOLEAN Repair, NewTable;
     GPTH Hdr; UINT8 *Ent; UINT32 NEnt, ESz; ENTX *X;
@@ -490,13 +490,13 @@ static VOID DiskName(DISK *d) {
     for (EFI_DEVICE_PATH *n = dp; n && !IsDevicePathEnd(n); n = NextDevicePathNode(n)) {
         if (DevicePathType(n) != MESSAGING_DEVICE_PATH) continue;
         switch (DevicePathSubType(n)) {
-        case 0x17: bus = L"NVMe"; break;
-        case 0x12: bus = L"SATA"; ata = TRUE; break;
-        case 0x01: bus = L"ATA"; ata = TRUE; break;
-        case 0x05: bus = L"USB"; scsi = TRUE; break;
-        case 0x02: bus = L"SCSI"; scsi = TRUE; break;
-        case 0x1A: bus = L"SD"; break;
-        case 0x1D: bus = L"eMMC"; break;
+        case 0x17: bus = L"NVMe"; d->Bus = DK_NVME; break;
+        case 0x12: bus = L"SATA"; ata = TRUE; d->Bus = DK_HDD; break;
+        case 0x01: bus = L"ATA"; ata = TRUE; d->Bus = DK_HDD; break;
+        case 0x05: bus = L"USB"; scsi = TRUE; d->Bus = DK_USB; break;
+        case 0x02: bus = L"SCSI"; scsi = TRUE; d->Bus = DK_HDD; break;
+        case 0x1A: bus = L"SD"; d->Bus = DK_SD; break;
+        case 0x1D: bus = L"eMMC"; d->Bus = DK_SD; break;
         }
     }
     CHAR16 model[48] = L""; DINFO *di = NULL;
@@ -642,17 +642,29 @@ static VOID DrawBar(DISK *d, UINTN y) {
     At(2, y + 1, ATTR(EFI_YELLOW, EFI_BLACK), line, bw);
 }
 
+static BOOLEAN Has(CHAR16 *s, CHAR16 *w) { UINTN n = StrLen(w); for (; *s; s++) if (!StrnCmp(s, w, n)) return TRUE; return FALSE; }
+static UINT8 RowCat(VROW *o) {
+    if (o->Free) return CAT_FREE;
+    if (Has(o->TypeTag, L"esp") || Has(o->TypeTag, L"bios_grub") || Has(o->TypeTag, L"apple-boot") || Has(o->TypeTag, L"xbootldr") || Has(o->TypeTag, L"msrecovery")) return CAT_BOOT;
+    if (Has(o->Fs, L"swap") || Has(o->TypeTag, L"swap")) return CAT_SWAP;
+    if (Has(o->Fs, L"luks") || Has(o->Fs, L"bitlocker") || Has(o->TypeTag, L"luks")) return CAT_LOCK;
+    if (!o->Fs[0]) return CAT_UNKNOWN;
+    return CAT_DATA;
+}
+
 /* what the main screen shows: built once, drawn by the text UI or the graphical one */
 static VOID BuildView(VIEW *v) {
     DISK *d = &Disks[Cur]; CHAR16 sz[32], us[32];
     BuildRows(d);
     SetMem(v, sizeof(*v), 0);
     v->NDisk = NDisks; v->Cur = Cur;
+    for (UINT32 i = 0; i < NDisks && i < VMAXDISK; i++) v->DiskKind[i] = Disks[i].Bus;
     for (UINT32 i = 0; i < NDisks && i < VMAXDISK; i++) SPrint(v->DiskTab[i], sizeof(v->DiskTab[i]), L"%s%s", Disks[i].Name, Disks[i].NOps ? L"  *" : L"");
     SPrint(v->DiskLine, sizeof(v->DiskLine), L"%s   %s   %d-byte sectors%s%s", d->Name,
            d->Kind == K_GPT ? L"GPT" : d->Kind == K_MBR ? L"MBR" : d->Kind == K_BADGPT ? L"GPT (damaged)" : L"no partition table",
            d->Bs, d->Ro ? L"   READ-ONLY" : L"", d->BootDisk ? L"   [OpenCore boot disk]" : L"");
-    v->BootDisk = d->BootDisk; v->DiskSectors = d->NBlk;
+    v->BootDisk = d->BootDisk; v->DiskSectors = d->NBlk; v->SectorBytes = d->Bs;
+    v->LastUsable = d->Kind == K_GPT ? d->Hdr.Last : d->NBlk - 1;
     v->NRows = NRows < VMAXROWS ? NRows : VMAXROWS; v->Sel = Sel;
     for (UINT32 r = 0; r < v->NRows; r++) {
         ROW *rw = &Rows[r]; VROW *o = &v->Row[r];
@@ -687,6 +699,7 @@ static VOID BuildView(VIEW *v) {
             SPrint(o->TypeTag, sizeof(o->TypeTag), L"%s%s", ti >= 0 ? Types[ti].Tag : L"?", fl);
         }
         StrCpy(o->Used, us);
+        o->Cat = RowCat(o);
     }
     v->NPending = d->NOps;
     for (UINT32 i = 0; i < 4 && i < d->NOps; i++) StrnCpy(v->Pending[i], d->Op[d->NOps - 1 - i], 159);
@@ -694,6 +707,7 @@ static VOID BuildView(VIEW *v) {
     v->CanEdit = d->Kind == K_GPT && !d->Ro;
     v->OnPart = v->NRows && !Rows[Sel].Free; v->OnFree = v->NRows && Rows[Sel].Free;
     v->CanUndo = d->NOps > 0;
+    v->CanResize = v->CanEdit && v->OnPart && !Rows[Sel].Free && !IsBoot(d, Rows[Sel].Slot);
 }
 
 static VOID Draw(VOID) {
@@ -873,65 +887,92 @@ static VOID OpDelete(DISK *d) {
     ZeroMem(E(d, slot), d->ESz); d->X[slot].Flags = 0;
 }
 
-static VOID OpResize(DISK *d) {
-    if (!Editable(d, TRUE)) return;
-    UINT32 slot = Rows[Sel].Slot; if (!NotBoot(d, slot)) return;
+/* what a resize of the selected partition may do */
+typedef struct { UINT32 slot; UINT64 lim, minb, maxb, curb; BOOLEAN hasfs, known, withfs; CHAR16 why[200]; } RSZ;
+static BOOLEAN ResizePrep(DISK *d, RSZ *z) {
+    if (!Editable(d, TRUE)) return FALSE;
+    SetMem(z, sizeof(*z), 0);
+    UINT32 slot = z->slot = Rows[Sel].Slot; if (!NotBoot(d, slot)) return FALSE;
     GPTE *e = E(d, slot); FSI *f = Info(d, slot);
     UINT64 lim = d->Hdr.Last, al = AlignB(d);
     for (UINT32 i = 0; i < d->NEnt; i++) if (i != slot && Used(d, i) && E(d, i)->Start > e->Start && E(d, i)->Start - 1 < lim) lim = E(d, i)->Start - 1;
-    UINT64 curb = (e->End - e->Start + 1) * d->Bs, maxb = (lim - e->Start + 1) * d->Bs, minb = al * d->Bs;
-    BOOLEAN hasfs = f && f->Fs[0], known = f && f->FsBytes, withfs = FALSE;
-    CHAR16 why[200] = L"";
+    z->lim = lim;
+    z->curb = (e->End - e->Start + 1) * d->Bs; z->maxb = (lim - e->Start + 1) * d->Bs; z->minb = al * d->Bs;
+    z->hasfs = f && f->Fs[0]; z->known = f && f->FsBytes;
     UINT64 os, oe;
-    if (d->X[slot].Flags & X_FAT32) { hasfs = FALSE; minb = FAT32_MIN; }
-    if (hasfs && FsKind(f) && Orig(d, slot, &os, &oe)) {
+    if (d->X[slot].Flags & X_FAT32) { z->hasfs = FALSE; z->minb = FAT32_MIN; }
+    if (z->hasfs && FsKind(f) && Orig(d, slot, &os, &oe)) {
         /* this one can be resized with its file system: ask the file-system code what it allows */
         FSDEV fd; FSCTX fx; FSRESIZE_INFO fi;
         FsDev(&fd, &fx, d, os, oe - os + 1); fd.progress = NULL;
         int r = FsKind(f) == 1 ? fat32_probe(&fd, &fi) : ext4_probe(&fd, &fi);
         if (!r && fi.ok) {
-            withfs = TRUE;
-            minb = Up(fi.min_bytes, al * d->Bs);
-            if (fi.max_bytes && maxb > fi.max_bytes) maxb = fi.max_bytes / (al * d->Bs) * (al * d->Bs);
-        } else { CHAR16 w[170]; A2U(w, fi.why[0] ? fi.why : fd.err, 170); SPrint(why, sizeof(why), L"Its %s file system can't be resized here: %s.", f->Fs, w); }
+            z->withfs = TRUE;
+            z->minb = Up(fi.min_bytes, al * d->Bs);
+            if (fi.max_bytes && z->maxb > fi.max_bytes) z->maxb = fi.max_bytes / (al * d->Bs) * (al * d->Bs);
+        } else { CHAR16 w[170]; A2U(w, fi.why[0] ? fi.why : fd.err, 170); SPrint(z->why, sizeof(z->why), L"Its %s file system can't be resized here: %s.", f->Fs, w); }
     }
-    if (!withfs && hasfs) minb = known ? f->FsBytes : curb;
-    if (minb > curb) minb = curb;
-    if (maxb < curb) maxb = curb;
-    CHAR16 c[32], mn[32], mx[32], txt[800], buf[32] = L"";
-    Hum(curb, c); Hum(minb, mn); Hum(maxb, mx);
-    SPrint(txt, sizeof(txt), L"Partition #%d is %s. New size: from %s to %s.\n%s%s%s\nThe start stays where it is. Examples: 100G, 250.5G, max",
-           slot + 1, c, mn, mx,
-           withfs ? L"Its " : L"", withfs ? f->Fs : L"",
-           withfs ? L" file system is resized with it (data is moved as needed)." :
-           why[0] ? why : !hasfs ? L"" : known ? L"Minimum = size of its file system (shrink the file system from its own OS first)."
-                                                 : L"Its file system size is unknown, so it can only grow.");
-    if (!InputBox(L"Resize", txt, buf, 20)) return;
-    UINT64 bytes = ParseSize(buf, maxb);
-    if (!bytes) { Note(L"Resize", L"Couldn't read that size.", A_WARN); return; }
-    if (bytes > maxb + al * d->Bs) { SPrint(txt, sizeof(txt), L"It can't be bigger than %s.", mx); Note(L"Resize", txt, A_WARN); return; }
-    UINT64 ne, last = e->Start + maxb / d->Bs - 1;
-    if (last > lim) last = lim;
-    if (bytes >= maxb) { ne = (last + 1) / al * al - 1; if (ne <= e->Start || (ne - e->Start + 1) * d->Bs < minb) ne = last; }
-    else { ne = e->Start + Up(bytes / d->Bs, al) - 1; if (ne > last) ne = last; }
-    UINT64 nbytes = (ne - e->Start + 1) * d->Bs;
-    if (nbytes < minb) { Hum(minb, mn); SPrint(txt, sizeof(txt), L"It can't be smaller than %s.", mn); Note(L"Resize", txt, A_WARN); return; }
+    if (!z->withfs && z->hasfs) z->minb = z->known ? f->FsBytes : z->curb;
+    if (z->minb > z->curb) z->minb = z->curb;
+    if (z->maxb < z->curb) z->maxb = z->curb;
+    return TRUE;
+}
+/* queue the resize to a new last sector (already clamped and aligned) */
+static VOID ResizeTo(DISK *d, RSZ *z, UINT64 ne) {
+    GPTE *e = E(d, z->slot); FSI *f = Info(d, z->slot);
+    CHAR16 c[32], mx[32], txt[400];
     if (ne == e->End) { StrCpy(Msg, L" Size unchanged."); return; }
-    if (hasfs && !withfs && ne > e->End) {
+    if (z->hasfs && !z->withfs && ne > e->End) {
         SPrint(txt, sizeof(txt), L"The partition grows; the %s file system inside it does not.\nGrow it afterwards from its own OS, e.g.\n"
                L"  apfs: diskutil apfs resizeContainer diskXsY 0\n  ntfs: Disk Management > Extend\nContinue?", f->Fs);
         if (!Ask(L"Resize", txt, A_BOX)) return;
     }
-    if (withfs && ne < e->End) {
+    if (z->withfs && ne < e->End) {
         SPrint(txt, sizeof(txt), L"Shrinking moves data out of the part that goes. If the power fails while that is\n"
                L"being written, the %s file system can be damaged. Make sure you have a backup.\nContinue?", f->Fs);
         if (!Ask(L"Resize", txt, A_WARN)) return;
     }
-    CHAR16 desc[160]; Hum(nbytes, mx);
-    SPrint(desc, sizeof(desc), L"Resize #%d  %s -> %s%s%s", slot + 1, c, mx, withfs ? L" with its " : L"", withfs ? f->Fs : L"");
+    CHAR16 desc[160]; Hum(z->curb, c); Hum((ne - e->Start + 1) * d->Bs, mx);
+    SPrint(desc, sizeof(desc), L"Resize #%d  %s -> %s%s%s", z->slot + 1, c, mx, z->withfs ? L" with its " : L"", z->withfs ? f->Fs : L"");
     Push(d, desc);
     e->End = ne;
-    if (withfs) d->X[slot].Flags |= X_FSRESIZE;
+    if (z->withfs) d->X[z->slot].Flags |= X_FSRESIZE;
+}
+/* the end of a partition dragged in the layout bar to sector 'want' */
+static VOID OpResizeTo(DISK *d, UINT64 want) {
+    RSZ z; if (!ResizePrep(d, &z)) return;
+    GPTE *e = E(d, z.slot); UINT64 al = AlignB(d);
+    UINT64 last = e->Start + z.maxb / d->Bs - 1; if (last > z.lim) last = z.lim;
+    UINT64 first = e->Start + Up(z.minb / d->Bs, al) - 1;
+    UINT64 ne;
+    if (want >= last) { ne = (last + 1) / al * al - 1; if (ne < first) ne = last; }
+    else { ne = e->Start + Up(want + 1 - e->Start, al) - 1; if (ne > last) ne = last; }
+    if (ne < first) { ne = first; StrCpy(Msg, L" That is as small as it can be."); }
+    if (ne > last) ne = last;
+    ResizeTo(d, &z, ne);
+}
+static VOID OpResize(DISK *d) {
+    RSZ z; if (!ResizePrep(d, &z)) return;
+    GPTE *e = E(d, z.slot); FSI *f = Info(d, z.slot); UINT64 al = AlignB(d);
+    CHAR16 c[32], mn[32], mx[32], txt[800], buf[32] = L"";
+    Hum(z.curb, c); Hum(z.minb, mn); Hum(z.maxb, mx);
+    SPrint(txt, sizeof(txt), L"Partition #%d is %s. New size: from %s to %s.\n%s%s%s\nThe start stays where it is. Examples: 100G, 250.5G, max",
+           z.slot + 1, c, mn, mx,
+           z.withfs ? L"Its " : L"", z.withfs ? f->Fs : L"",
+           z.withfs ? L" file system is resized with it (data is moved as needed)." :
+           z.why[0] ? z.why : !z.hasfs ? L"" : z.known ? L"Minimum = size of its file system (shrink the file system from its own OS first)."
+                                                     : L"Its file system size is unknown, so it can only grow.");
+    if (!InputBox(L"Resize", txt, buf, 20)) return;
+    UINT64 bytes = ParseSize(buf, z.maxb);
+    if (!bytes) { Note(L"Resize", L"Couldn't read that size.", A_WARN); return; }
+    if (bytes > z.maxb + al * d->Bs) { SPrint(txt, sizeof(txt), L"It can't be bigger than %s.", mx); Note(L"Resize", txt, A_WARN); return; }
+    UINT64 ne, last = e->Start + z.maxb / d->Bs - 1;
+    if (last > z.lim) last = z.lim;
+    if (bytes >= z.maxb) { ne = (last + 1) / al * al - 1; if (ne <= e->Start || (ne - e->Start + 1) * d->Bs < z.minb) ne = last; }
+    else { ne = e->Start + Up(bytes / d->Bs, al) - 1; if (ne > last) ne = last; }
+    UINT64 nbytes = (ne - e->Start + 1) * d->Bs;
+    if (nbytes < z.minb) { Hum(z.minb, mn); SPrint(txt, sizeof(txt), L"It can't be smaller than %s.", mn); Note(L"Resize", txt, A_WARN); return; }
+    ResizeTo(d, &z, ne);
 }
 
 static VOID OpType(DISK *d) {
@@ -1120,6 +1161,40 @@ static VOID Help(VOID) {
 }
 
 /* ---------------------------------------------------------------- main */
+/* light or dark: OpenCanopy's Chardonnay pictures are light, the others dark; failing that, the
+   boot picker's background colour (DefaultBackgroundColor, BGRA, in OpenCore's NVRAM vendor GUID) */
+static EFI_GUID OcVendorGuid = { 0x4D1EDE05, 0x38C7, 0x4A6A, { 0x9C, 0xC6, 0x4B, 0xCC, 0xA8, 0xB3, 0x8C, 0x14 } };
+static CHAR8 *Find8(CHAR8 *h, UINTN n, CHAR8 *w) {
+    UINTN m = 0; while (w[m]) m++;
+    for (UINTN i = 0; i + m <= n; i++) if (!CompareMem(h + i, w, m)) return h + i;
+    return NULL;
+}
+static UINT32 DetectTheme(EFI_LOADED_IMAGE *li) {
+    EFI_FILE_IO_INTERFACE *fs = NULL; EFI_FILE *root = NULL, *f = NULL;
+    if (li && !EFI_ERROR(BS->HandleProtocol(li->DeviceHandle, &FileSystemProtocol, (VOID **)&fs)) && fs &&
+        !EFI_ERROR(fs->OpenVolume(fs, &root)) &&
+        !EFI_ERROR(root->Open(root, &f, L"\\EFI\\OC\\config.plist", EFI_FILE_MODE_READ, 0))) {
+        UINTN n = 1 << 20; CHAR8 *b = AllocatePool(n);
+        if (b && !EFI_ERROR(f->Read(f, &n, b))) {
+            CHAR8 *k = Find8(b, n, (CHAR8 *)"<key>PickerVariant</key>");
+            if (k) {
+                CHAR8 *v = Find8(k, n - (UINTN)(k - b), (CHAR8 *)"<string>"), *e = v ? Find8(v, n - (UINTN)(v - b), (CHAR8 *)"</string>") : NULL;
+                if (e && Find8(v, (UINTN)(e - v), (CHAR8 *)"Chardonnay")) { FreePool(b); f->Close(f); root->Close(root); return THEME_LIGHT; }
+                if (e && !Find8(v, (UINTN)(e - v), (CHAR8 *)"Auto")) { FreePool(b); f->Close(f); root->Close(root); return THEME_DARK; }
+            }
+        }
+        if (b) FreePool(b);
+        f->Close(f);
+    }
+    if (root) root->Close(root);
+    UINT8 c[4]; UINTN cs = sizeof(c); UINT32 at;
+    if (!EFI_ERROR(RT->GetVariable(L"DefaultBackgroundColor", &OcVendorGuid, &at, &cs, c)) && cs >= 3) {
+        UINT32 luma = (c[2] * 299 + c[1] * 587 + c[0] * 114) / 1000;   /* B, G, R */
+        if (luma > 140) return THEME_LIGHT;
+    }
+    return THEME_DARK;
+}
+
 EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *systab) {
     InitializeLib(image, systab);
     BS->SetWatchdogTimer(0, 0, 0, NULL);
@@ -1135,12 +1210,13 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *systab) {
     W = c < 511 ? c : 511; H = r;
     ST->ConOut->EnableCursor(ST->ConOut, FALSE);
     /* options (Misc -> Tools -> Arguments): "text" = the text UI, "nomouse" = no pointer */
-    BOOLEAN wanttext = FALSE, nomouse = FALSE;
+    BOOLEAN wanttext = FALSE, nomouse = FALSE; UINT32 theme = 0;
     if (li && li->LoadOptions && li->LoadOptionsSize >= 2) {
         CHAR16 *o = li->LoadOptions; UINTN n = li->LoadOptionsSize / 2;
         for (UINTN i = 0; i + 3 < n; i++) {
             if ((o[i] == 't' || o[i] == 'T') && o[i + 1] == 'e' && o[i + 2] == 'x' && o[i + 3] == 't') wanttext = TRUE;
             if (i + 6 < n && o[i] == 'n' && o[i + 1] == 'o' && o[i + 2] == 'm' && o[i + 3] == 'o' && o[i + 4] == 'u') nomouse = TRUE;
+            if (i + 7 < n && !StrnCmp(o + i, L"theme=", 6)) theme = o[i + 6] == 'l' || o[i + 6] == 'L' ? THEME_LIGHT : THEME_DARK;
         }
     }
     Vw = AllocateZeroPool(sizeof(VIEW));
@@ -1154,7 +1230,7 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *systab) {
     ScanDisks();
     if (!NDisks) { Cls(); Print(L"No disks found. Press any key.\n"); Key(); return EFI_SUCCESS; }
     for (UINT32 i = 0; i < NDisks; i++) if (Disks[i].BootDisk) { Cur = i; break; }
-    if (!wanttext) Gfx = GuiInit(!nomouse);
+    if (!wanttext) { if (!theme) theme = DetectTheme(li); Gfx = GuiInit(!nomouse, theme); }
     Cls();
     for (;;) {
         DISK *d = &Disks[Cur];
@@ -1171,6 +1247,7 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *systab) {
         else if (ch == '\t' || k.ScanCode == SC_RIGHT) { Cur = (Cur + 1) % NDisks; Sel = Top = 0; popup = FALSE; }
         else if (k.ScanCode == SC_LEFT) { Cur = (Cur + NDisks - 1) % NDisks; Sel = Top = 0; popup = FALSE; }
         else if (k.ScanCode == UI_DISK) { UINT32 c = GuiClickDisk(); if (c < NDisks && c != Cur) { Cur = c; Sel = Top = 0; } popup = FALSE; }
+        else if (k.ScanCode == UI_DRAG) { UINT32 r = GuiClickRow(); if (r < NRows) { Sel = r; OpResizeTo(d, GuiDragEnd()); } }
         else if (k.ScanCode == UI_ROW) { UINT32 r = GuiClickRow(); if (r == Sel) OpInfo(d); else { if (r < NRows) Sel = r; popup = FALSE; } }
         else if (ch == 'n') OpNew(d);
         else if (ch == 'd' || k.ScanCode == 8 /* Delete */) OpDelete(d);

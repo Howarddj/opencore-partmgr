@@ -2,11 +2,13 @@
 
 A GParted-style partition editor that runs from the OpenCore picker, so you can fix partitions before any OS starts:
 create, delete, retype, rename, format and **resize partitions together with their FAT32 or ext2/3/4 file systems**.
-It's one ~225 KB UEFI app in `EFI/OC/Tools`; nothing else goes on the ESP.
+It's one ~260 KB UEFI app in `EFI/OC/Tools`; nothing else goes on the ESP.
 
 ![The main screen](docs/main.png)
 
-![Resizing an ext4 partition with its file system](docs/resize.png)
+![Dragging the end of a partition to resize it](docs/drag.png)
+
+![The light theme](docs/light.png)
 
 **What it does**
 - Every disk the firmware sees (NVMe, SATA, USB, SD), with a layout bar and a list: GPT name, file system, label,
@@ -24,7 +26,11 @@ It's one ~225 KB UEFI app in `EFI/OC/Tools`; nothing else goes on the ESP.
   are grown after it. It writes the primary and backup GPT with correct CRCs. If one copy is damaged, it loads the
   other and Apply repairs both.
 - **Graphical UI** with mouse/trackpad support, sized for HiDPI panels (2x above 1900x1150), or a text UI (the
-  `text` argument, or when there's no graphics). Every action has a key.
+  `text` argument, or when there's no graphics). Every action has a key. Icons for disks (NVMe, SATA, USB, SD),
+  partition kinds and actions. **Drag the handle** on the selected partition's end in the layout bar to resize it;
+  the new size shows while you drag and snaps to whole MiB, within what the file system allows.
+- **Light or dark**, following OpenCore: OpenCanopy's `Chardonnay` picker variant (or a light
+  `DefaultBackgroundColor`) gives the light theme, anything else the dark one. `theme=light` / `theme=dark` overrides.
 
 **Mouse / trackpad**: it uses whatever pointer the firmware offers. Many firmwares have none; OpenCore ships
 `UsbMouseDxe.efi` and `Ps2MouseDxe.efi` (add them to `UEFI -> Drivers`). I2C laptop trackpads usually have no UEFI
@@ -62,7 +68,7 @@ After Apply it offers to restart, because the firmware and OpenCore only see the
    | Flavour | Auto |
    | RealPath | **true**, so it knows which partition OpenCore runs from |
    | TextMode | **true** |
-   | Arguments | empty; `text` for the text UI, `nomouse` to ignore pointers |
+   | Arguments | empty; `text` for the text UI, `nomouse` to ignore pointers, `theme=light` or `theme=dark` |
    | Comment | anything |
    | FullNvramAccess | false |
 
@@ -87,7 +93,7 @@ sudo python3 test/fsfuzz.py ext4 18                      # filled by the kernel 
   USB disk, the ESP) and drives the text UI over the serial console: create + format, delete, grow ext4 with its file
   system, shrink FAT32 with its file system, retype, rename, undo, apply, a new GPT; then checks the disks with
   `sgdisk -v`, `fsck.vfat`, `e2fsck`, `dumpe2fs` and the files. It clicks through the graphical UI with a USB mouse
-  (OpenCore's `UsbMouseDxe`) and checks the screen, and launches it from a real OpenCore 1.0.8 picker.
+  (OpenCore's `UsbMouseDxe`), drags a partition's end to resize it, checks the screen in both themes, and launches it from a real OpenCore 1.0.8 picker.
 - **fsfuzz.py** runs random rounds of shrink-to-minimum, random shrinks and grows (including ones that need a bigger
   FAT32 FAT or consume ext4's reserved GDT blocks). ext4 covers 9 layouts: default ext4, orphan_file, uninit_bg
   without metadata_csum, 1 KiB blocks, no 64bit/flex_bg, 128-byte inodes, few inodes, ext3 and ext2; the kernel fills

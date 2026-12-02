@@ -13,7 +13,7 @@ PartMgr.efi: PartMgr.so
 OBJS = PartMgr.o gui.o fat32.o ext4.o fsutil.o
 PartMgr.so: $(OBJS)
 	ld -nostdlib -znocombreloc -shared -Bsymbolic -T $(LDS) $(CRT0) $(OBJS) -o $@ -L$(EFILIB) -L$(EFILIB)/gnuefi -lgnuefi -lefi
-%.o: %.c fs.h ui.h font.h
+%.o: %.c fs.h ui.h font.h icons.h
 	gcc $(CFLAGS) -c $< -o $@
 clean:
 	rm -f *.o PartMgr.so PartMgr.efi

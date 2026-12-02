@@ -5,6 +5,7 @@
  */
 #include "ui.h"
 #include "font.h"
+#include "icons.h"
 
 static EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop;
 static UINT32 *Fb;                 /* back buffer, 0x00RRGGBB */
@@ -19,18 +20,22 @@ static BOOLEAN Btn;
 static VIEW *Last;
 
 /* theme */
-#define C_BG     0x1C1C1E
-#define C_PANEL  0x2C2C2E
-#define C_PANEL2 0x3A3A3C
-#define C_LINE   0x48484A
-#define C_TEXT   0xF2F2F7
-#define C_DIM    0x98989D
-#define C_ACCENT 0x0A84FF
-#define C_SELROW 0x15406E
-#define C_RED    0xFF453A
-#define C_GREEN  0x32D74B
-#define C_YELLOW 0xFFD60A
-#define C_ORANGE 0xFF9F0A
+typedef struct { UINT32 bg, panel, panel2, line, text, dim, dis, accent, selrow, red, green, yellow, orange, shadow, field, segtext; } PAL;
+static const PAL Dark  = { 0x1C1C1E, 0x2C2C2E, 0x3A3A3C, 0x48484A, 0xF2F2F7, 0x98989D, 0x5C5C60, 0x0A84FF, 0x15406E, 0xFF453A, 0x32D74B, 0xFFD60A, 0xFF9F0A, 0x0A0A0B, 0x111113, 0x101010 };
+static const PAL Light = { 0xF2F2F7, 0xFFFFFF, 0xE5E5EA, 0xD1D1D6, 0x1C1C1E, 0x6E6E73, 0xB0B0B5, 0x007AFF, 0xD3E5FF, 0xD70015, 0x248A3D, 0xA05A00, 0xFF9500, 0xB8B8BF, 0xF7F7F9, 0x101010 };
+static PAL P;
+#define C_BG     P.bg
+#define C_PANEL  P.panel
+#define C_PANEL2 P.panel2
+#define C_LINE   P.line
+#define C_TEXT   P.text
+#define C_DIM    P.dim
+#define C_ACCENT P.accent
+#define C_SELROW P.selrow
+#define C_RED    P.red
+#define C_GREEN  P.green
+#define C_YELLOW P.yellow
+#define C_ORANGE P.orange
 
 /* ---------------------------------------------------------------- hit regions */
 typedef struct { INTN x, y, w, h; UINT16 scan; CHAR16 ch; UINT32 val; } HIT;
@@ -87,6 +92,21 @@ static INTN Text(INTN x, INTN y, const FONT *f, CHAR16 *s, UINT32 c, INTN maxw) 
     }
     return x - x0;
 }
+static VOID Icon(INTN x, INTN y, UINTN id, UINT32 c) {
+    const ICONIMG *im = &(S == 2 ? Icons36 : Icons18)[id];
+    for (INTN j = 0; j < im->n; j++) for (INTN i = 0; i < im->n; i++) {
+        UINTN k = j * im->n + i; UINT32 a = (im->bits[k >> 1] >> ((k & 1) * 4)) & 15;
+        if (a) Blend(x + i, y + j, c, a * 17);
+    }
+}
+#define ICON (18 * S)
+static VOID GHum(UINT64 b, CHAR16 *out) {
+    static CHAR16 *u[] = { L"B", L"KiB", L"MiB", L"GiB", L"TiB", L"PiB" };
+    UINTN i = 0; UINT64 div = 1;
+    while (i < 5 && b >= div * 1024) { div *= 1024; i++; }
+    UINT64 t = (b * 10 + div / 2) / div;
+    if (!i) SPrint(out, 64, L"%ld B", b); else SPrint(out, 64, L"%ld.%ld %s", t / 10, t % 10, u[i]);
+}
 static VOID TextR(INTN right, INTN y, const FONT *f, CHAR16 *s, UINT32 c) { Text(right - TextW(f, s), y, f, s, c, 0); }
 static VOID TextC(INTN cx, INTN y, const FONT *f, CHAR16 *s, UINT32 c) { Text(cx - TextW(f, s) / 2, y, f, s, c, 0); }
 
@@ -117,7 +137,8 @@ static VOID CursorDraw(BOOLEAN on) {
 static VOID Present(VOID) { Blit(0, 0, SW, SH); CursorDraw(TRUE); }
 
 /* ---------------------------------------------------------------- init */
-BOOLEAN GuiInit(BOOLEAN wantPointer) {
+BOOLEAN GuiInit(BOOLEAN wantPointer, UINT32 theme) {
+    P = theme == THEME_LIGHT ? Light : Dark;
     EFI_GUID gg = EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID;
     if (EFI_ERROR(BS->HandleProtocol(ST->ConsoleOutHandle, &gg, (VOID **)&Gop)) &&
         EFI_ERROR(BS->LocateProtocol(&gg, NULL, (VOID **)&Gop))) return FALSE;
@@ -149,8 +170,25 @@ VOID GuiDone(VOID) {
 
 /* ---------------------------------------------------------------- events */
 static BOOLEAN Inside(HIT *h) { return Mx >= h->x && Mx < h->x + h->w && My >= h->y && My < h->y + h->h; }
+/* drag state: the end of the selected partition, by its handle in the layout bar */
+static BOOLEAN Drag; static UINT32 DragRow; static INTN DragX, DragXMin, DragXMax, BarX0, BarW; static UINT64 DragEnd, DragLim;
+UINT64 GuiDragEnd(VOID) { return DragEnd; }
+static UINT64 XToSector(VIEW *v, INTN x) { return (UINT64)(x - BarX0) * v->DiskSectors / (UINT64)BarW; }
+
+static VOID DragTo(INTN x) {
+    if (x < DragXMin) x = DragXMin;
+    if (x > DragXMax) x = DragXMax;
+    DragX = x;
+    VROW *w = &Last->Row[DragRow];
+    UINT64 e = x >= DragXMax ? DragLim : XToSector(Last, x);
+    UINT64 al = Last->SectorBytes ? (1 << 20) / Last->SectorBytes : 1;   /* whole MiB, as the resize will be */
+    if (e < w->S) e = w->S;
+    if (e < DragLim) e = w->S + (e - w->S + al) / al * al - 1;
+    if (e > DragLim) e = DragLim;
+    DragEnd = e;
+}
 static BOOLEAN PollPointer(EFI_INPUT_KEY *k) {
-    BOOLEAN click = FALSE, moved = FALSE; INTN ox = Mx, oy = My;
+    BOOLEAN click = FALSE, release = FALSE, moved = FALSE, b = Btn; INTN ox = Mx, oy = My;
     if (Ap) {
         EFI_ABSOLUTE_POINTER_STATE st;
         if (!EFI_ERROR(Ap->GetState(Ap, &st))) {
@@ -158,9 +196,7 @@ static BOOLEAN PollPointer(EFI_INPUT_KEY *k) {
             INTN nx = (INTN)((st.CurrentX - m->AbsoluteMinX) * (UINT64)(SW - 1) / (m->AbsoluteMaxX - m->AbsoluteMinX));
             INTN ny = (INTN)((st.CurrentY - m->AbsoluteMinY) * (UINT64)(SH - 1) / (m->AbsoluteMaxY - m->AbsoluteMinY));
             if (nx != Mx || ny != My) { Mx = nx; My = ny; moved = TRUE; }
-            BOOLEAN b = (st.ActiveButtons & 1) != 0;
-            if (b && !Btn) click = TRUE;
-            Btn = b;
+            b = (st.ActiveButtons & 1) != 0;
         }
     }
     if (Sp) {
@@ -174,15 +210,35 @@ static BOOLEAN PollPointer(EFI_INPUT_KEY *k) {
                 Mx += dx; My += dy; moved = TRUE;
                 if (Mx < 0) Mx = 0; if (My < 0) My = 0; if (Mx >= SW) Mx = SW - 1; if (My >= SH) My = SH - 1;
             }
-            if (st.LeftButton && !Btn) click = TRUE;
-            Btn = st.LeftButton;
+            b = st.LeftButton;
         }
+    }
+    click = b && !Btn; release = !b && Btn; Btn = b;
+    if (Drag) {
+        if (moved) { DragTo(Mx); GuiDraw(Last); }
+        if (release) {
+            Drag = FALSE; GuiDraw(Last);
+            k->ScanCode = UI_DRAG; k->UnicodeChar = 0; ClickRow = DragRow;
+            return TRUE;
+        }
+        return FALSE;
     }
     if (moved) {
         INTN cx = Mx, cy = My; Mx = ox; My = oy; CursorDraw(FALSE); Mx = cx; My = cy; CursorDraw(TRUE);
     }
     if (!click) return FALSE;
     for (UINTN i = NHits; i-- > 0;) if (Inside(&Hits[i])) {
+        if (Hits[i].scan == UI_GRAB && Last) {
+            /* start dragging the end of this partition: up to the next partition or the last usable sector */
+            VIEW *v = Last; UINT32 r = Hits[i].val; VROW *w = &v->Row[r];
+            DragLim = v->LastUsable;
+            for (UINT32 q = r + 1; q < v->NRows; q++) if (!v->Row[q].Free) { DragLim = v->Row[q].S - 1; break; }
+            DragRow = r; Drag = TRUE;
+            DragXMin = BarX0 + (INTN)((w->S + 1) * (UINT64)BarW / v->DiskSectors) + 2 * S;
+            DragXMax = BarX0 + (INTN)((DragLim + 1) * (UINT64)BarW / v->DiskSectors);
+            DragTo(Mx); GuiDraw(Last);
+            return FALSE;
+        }
         k->ScanCode = Hits[i].scan; k->UnicodeChar = Hits[i].ch;
         if (Hits[i].scan == UI_ROW) ClickRow = Hits[i].val;
         if (Hits[i].scan == UI_DISK) ClickDisk = Hits[i].val;
@@ -228,13 +284,21 @@ static UINT32 FsColor(CHAR16 *fs) {
     if (fs[0] == 'u' || fs[0] == '(') return 0x8E8E93;
     return 0xAC8E68;
 }
-static VOID Button(INTN x, INTN y, INTN w, INTN h, CHAR16 *label, CHAR16 key, BOOLEAN on, BOOLEAN primary) {
-    UINT32 bg = !on ? C_PANEL : primary ? C_ACCENT : C_PANEL2, fg = on ? C_TEXT : 0x5C5C60;
+static INTN BtnW(CHAR16 *label) { return TextW(FR, label) + 28 * S; }
+static INTN IBtnW(CHAR16 *label) { return TextW(FR, label) + 28 * S + ICON + 7 * S; }
+static VOID Button(INTN x, INTN y, INTN w, INTN h, CHAR16 *label, CHAR16 key, BOOLEAN on, BOOLEAN primary, INTN icon) {
+    UINT32 bg = !on ? C_PANEL : primary ? C_ACCENT : C_PANEL2, fg = !on ? P.dis : primary ? 0xFFFFFF : C_TEXT;
     Round(x, y, w, h, 7 * S, bg);
-    TextC(x + w / 2, y + (h - FR->height) / 2, FR, label, fg);
+    if (icon >= 0) {
+        INTN tw = TextW(FR, label), cx = x + (w - (ICON + 7 * S + tw)) / 2;
+        Icon(cx, y + (h - ICON) / 2, (UINTN)icon, fg);
+        Text(cx + ICON + 7 * S, y + (h - FR->height) / 2, FR, label, fg, 0);
+    } else TextC(x + w / 2, y + (h - FR->height) / 2, FR, label, fg);
     if (on) Hit(x, y, w, h, 0, key, 0);
 }
-static INTN BtnW(CHAR16 *label) { return TextW(FR, label) + 28 * S; }
+
+static const UINT8 DiskIcon[] = { IC_DISK, IC_NVME, IC_HDD, IC_USB, IC_SD };
+static const UINT8 CatIcon[] = { IC_CAT_DATA, IC_CAT_BOOT, IC_CAT_SWAP, IC_CAT_LOCK, IC_CAT_FREE, IC_CAT_UNKNOWN };
 
 VOID GuiDraw(VIEW *v) {
     Last = v; NHits = 0;
@@ -242,17 +306,24 @@ VOID GuiDraw(VIEW *v) {
     Fill(0, 0, SW, SH, C_BG);
     /* title */
     y = 14 * S;
-    Text(m, y, FB, L"Partition Manager", C_TEXT, 0);
-    Text(m + TextW(FB, L"Partition Manager") + 10 * S, y, FR, L"OpenCore tool", C_DIM, 0);
-    TextR(SW - m, y, FR, L"H  help     Q  quit", C_DIM);
-    y += lh + 14 * S;
+    Icon(m, y, IC_HDD, C_ACCENT);
+    Text(m + ICON + 8 * S, y, FB, L"Partition Manager", C_TEXT, 0);
+    Text(m + ICON + 8 * S + TextW(FB, L"Partition Manager") + 10 * S, y, FR, L"OpenCore tool", C_DIM, 0);
+    {
+        INTN w = IBtnW(L"Quit"), h = lh + 10 * S, x = SW - m - w, by = y - 5 * S;
+        Button(x, by, w, h, L"Quit", 'q', TRUE, FALSE, IC_QUIT);
+        INTN w2 = IBtnW(L"Help"); Button(x - 8 * S - w2, by, w2, h, L"Help", 'h', TRUE, FALSE, IC_HELP);
+    }
+    y += lh + 16 * S;
     /* disk tabs */
     INTN x = m;
     for (UINT32 i = 0; i < v->NDisk; i++) {
-        INTN w = TextW(FR, v->DiskTab[i]) + 32 * S, h = lh + 14 * S;
+        INTN w = TextW(FR, v->DiskTab[i]) + 40 * S + ICON, h = lh + 14 * S;
         if (x + w > SW - m) break;
-        Round(x, y, w, h, h / 2, i == v->Cur ? C_ACCENT : C_PANEL);
-        Text(x + 16 * S, y + 7 * S, FR, v->DiskTab[i], i == v->Cur ? C_TEXT : C_DIM, 0);
+        BOOLEAN cur = i == v->Cur;
+        Round(x, y, w, h, h / 2, cur ? C_ACCENT : C_PANEL);
+        Icon(x + 14 * S, y + (h - ICON) / 2, DiskIcon[v->DiskKind[i] < 5 ? v->DiskKind[i] : 0], cur ? 0xFFFFFF : C_DIM);
+        Text(x + 20 * S + ICON, y + 7 * S, FR, v->DiskTab[i], cur ? 0xFFFFFF : C_DIM, 0);
         Hit(x, y, w, h, UI_DISK, 0, i);
         x += w + 8 * S;
     }
@@ -260,45 +331,70 @@ VOID GuiDraw(VIEW *v) {
     Text(m, y, FR, v->DiskLine, C_DIM, SW - 2 * m);
     y += lh + 10 * S;
     /* layout bar */
-    INTN bx = m, bw = SW - 2 * m, bh = 54 * S;
+    INTN bx = m, bw = SW - 2 * m, bh = 54 * S, bary = y;
+    BarX0 = bx + 3 * S; BarW = bw - 6 * S;
     Round(bx, y, bw, bh, 10 * S, C_PANEL);
-    INTN sx0 = -1, sx1 = -1;
+    INTN sx0 = -1, sx1 = -1, hx = -1;
     for (UINT32 r = 0; r < v->NRows && v->DiskSectors; r++) {
         VROW *w = &v->Row[r];
-        INTN x0 = bx + 3 * S + (INTN)(w->S * (UINT64)(bw - 6 * S) / v->DiskSectors), x1 = bx + 3 * S + (INTN)((w->E + 1) * (UINT64)(bw - 6 * S) / v->DiskSectors);
+        INTN x0 = BarX0 + (INTN)(w->S * (UINT64)BarW / v->DiskSectors), x1 = BarX0 + (INTN)((w->E + 1) * (UINT64)BarW / v->DiskSectors);
         if (x1 - x0 < 3 * S) x1 = x0 + 3 * S;
+        BOOLEAN dragging = Drag && r == DragRow;
+        if (dragging) {
+            Frame(x0 + S, y + 3 * S, x1 - x0 - 2 * S, bh - 6 * S, S, C_DIM);   /* where it was */
+            x1 = DragX;
+        }
         if (!w->Free) {
-            Round(x0 + S, y + 3 * S, x1 - x0 - 2 * S, bh - 6 * S, 7 * S, FsColor(w->Fs));
-            if (w->UsedPm != 0xFFFFFFFF && x1 - x0 > 12 * S) {     /* used share, darker */
+            UINT32 fc = FsColor(w->Fs);
+            Round(x0 + S, y + 3 * S, x1 - x0 - 2 * S, bh - 6 * S, 7 * S, fc);
+            if (w->UsedPm != 0xFFFFFFFF && x1 - x0 > 12 * S && !dragging) {
                 INTN uw = (INTN)((x1 - x0 - 2 * S) * (UINT64)w->UsedPm / 1000);
-                if (uw > 4 * S) { UINT32 c = Mix(0x000000, FsColor(w->Fs), 70); Round(x0 + S, y + 3 * S, uw, bh - 6 * S, 7 * S, c); }
+                if (uw > 4 * S) Round(x0 + S, y + 3 * S, uw, bh - 6 * S, 7 * S, Mix(0x000000, fc, 70));
             }
-            CHAR16 lab[64]; SPrint(lab, sizeof(lab), L"%s  %s", w->Fs[0] ? w->Fs : L"?", w->Size);
-            if (TextW(FR, lab) + 12 * S > x1 - x0) StrCpy(lab, w->Fs);
-            if (TextW(FR, lab) + 12 * S <= x1 - x0) TextC((x0 + x1) / 2, y + (bh - lh) / 2, FR, lab, 0x101010);
-        } else if (x1 - x0 > TextW(FR, L"free") + 12 * S) TextC((x0 + x1) / 2, y + (bh - lh) / 2, FR, L"free", 0x6E6E73);
+            CHAR16 lab[64], ns[32];
+            if (dragging) GHum((DragEnd - w->S + 1) * v->SectorBytes, ns); else StrCpy(ns, w->Size);
+            SPrint(lab, sizeof(lab), L"%s  %s", w->Fs[0] ? w->Fs : L"?", ns);
+            if (TextW(FR, lab) + ICON + 20 * S > x1 - x0) StrCpy(lab, w->Fs[0] ? w->Fs : L"?");
+            INTN lw = TextW(FR, lab) + ICON + 6 * S;
+            if (lw + 14 * S <= x1 - x0) {
+                INTN lx = (x0 + x1 - lw) / 2;
+                Icon(lx, y + (bh - ICON) / 2, CatIcon[w->Cat < 6 ? w->Cat : 0], P.segtext);
+                Text(lx + ICON + 6 * S, y + (bh - lh) / 2, FR, lab, P.segtext, 0);
+            } else if (ICON + 8 * S <= x1 - x0) Icon((x0 + x1 - ICON) / 2, y + (bh - ICON) / 2, CatIcon[w->Cat < 6 ? w->Cat : 0], P.segtext);
+        } else if (x1 - x0 > TextW(FR, L"free") + 12 * S) TextC((x0 + x1) / 2, y + (bh - lh) / 2, FR, L"free", C_DIM);
         Hit(x0, y, x1 - x0, bh, UI_ROW, 0, r);
-        if (r == v->Sel) { sx0 = x0; sx1 = x1; }
+        if (r == v->Sel) { sx0 = x0; sx1 = x1; if (!w->Free && v->CanResize) hx = x1; }
     }
-    if (sx0 >= 0) { Frame(sx0, y, sx1 - sx0, bh, 2 * S, C_TEXT); }
+    if (sx0 >= 0) Frame(sx0, y, sx1 - sx0, bh, 2 * S, C_TEXT);
+    if (hx >= 0) {     /* the drag handle on the selected partition's end */
+        INTN hw = 12 * S, hh = bh - 14 * S, hy = y + 7 * S, hxx = hx - hw / 2 - S;
+        Round(hxx, hy, hw, hh, 5 * S, 0xFFFFFF); Frame(hxx, hy, hw, hh, S, 0x8E8E93);
+        for (INTN k = -1; k <= 1; k++) Fill(hxx + 3 * S, hy + hh / 2 + k * 5 * S, hw - 6 * S, S, 0x8E8E93);
+        Hit(hxx - 4 * S, y, hw + 8 * S, bh, UI_GRAB, 0, v->Sel);
+    }
     y += bh + 14 * S;
     /* toolbar */
-    struct { CHAR16 *l; CHAR16 k; BOOLEAN on, primary; } tb[] = {
-        { L"New", 'n', v->CanEdit && v->OnFree, 0 }, { L"Delete", 'd', v->CanEdit && v->OnPart, 0 }, { L"Resize", 'r', v->CanEdit && v->OnPart, 0 },
-        { L"Format", 'f', v->CanEdit && v->OnPart, 0 }, { L"Type", 't', v->CanEdit && v->OnPart, 0 }, { L"Name", 'l', v->CanEdit && v->OnPart, 0 },
-        { L"Info", 'i', v->NRows > 0, 0 }, { L"New GPT", 'g', TRUE, 0 },
+    struct { CHAR16 *l; CHAR16 k; BOOLEAN on; INTN ic; } tb[] = {
+        { L"New", 'n', v->CanEdit && v->OnFree, IC_NEW }, { L"Delete", 'd', v->CanEdit && v->OnPart, IC_DELETE },
+        { L"Resize", 'r', v->CanEdit && v->OnPart, IC_RESIZE }, { L"Format", 'f', v->CanEdit && v->OnPart, IC_FORMAT },
+        { L"Type", 't', v->CanEdit && v->OnPart, IC_TYPE }, { L"Name", 'l', v->CanEdit && v->OnPart, IC_NAME },
+        { L"Info", 'i', v->NRows > 0, IC_INFO }, { L"New GPT", 'g', TRUE, IC_GPT },
     };
     x = m; INTN th = lh + 16 * S;
-    for (UINTN i = 0; i < sizeof(tb) / sizeof(tb[0]); i++) { INTN w = BtnW(tb[i].l); Button(x, y, w, th, tb[i].l, tb[i].k, tb[i].on, FALSE); x += w + 8 * S; }
-    {
-        CHAR16 ap[40]; SPrint(ap, sizeof(ap), v->NPending ? L"Apply %d" : L"Apply", v->NPending);
-        INTN w = BtnW(ap); Button(SW - m - w, y, w, th, ap, 'a', v->NPending > 0, TRUE);
-        INTN w2 = BtnW(L"Undo"); Button(SW - m - w - 8 * S - w2, y, w2, th, L"Undo", 'u', v->CanUndo, FALSE);
+    CHAR16 ap[40]; SPrint(ap, sizeof(ap), v->NPending ? L"Apply %d" : L"Apply", v->NPending);
+    INTN wa = IBtnW(ap), wu = IBtnW(L"Undo");
+    for (UINTN i = 0; i < sizeof(tb) / sizeof(tb[0]); i++) {
+        INTN w = IBtnW(tb[i].l);
+        if (x + w > SW - m - wa - wu - 24 * S) { w = BtnW(tb[i].l); if (x + w > SW - m - wa - wu - 24 * S) break; Button(x, y, w, th, tb[i].l, tb[i].k, tb[i].on, FALSE, -1); }
+        else Button(x, y, w, th, tb[i].l, tb[i].k, tb[i].on, FALSE, tb[i].ic);
+        x += w + 8 * S;
     }
+    Button(SW - m - wa, y, wa, th, ap, 'a', v->NPending > 0, TRUE, IC_APPLY);
+    Button(SW - m - wa - 8 * S - wu, y, wu, th, L"Undo", 'u', v->CanUndo, FALSE, IC_UNDO);
     y += th + 14 * S;
     /* table */
     INTN tx = m, tw = SW - 2 * m, rh = lh + 14 * S;
-    INTN cx[8] = { 0, 44, 220, 372, 510, 620, 790, 0 };     /* at 1x; the type column takes the rest */
+    INTN cx[8] = { 0, 44, 220, 372, 510, 620, 790, 0 };
     for (int i = 0; i < 7; i++) cx[i] = tx + 12 * S + cx[i] * S * (tw - 24 * S) / (1240 * S);
     CHAR16 *hd[7] = { L"#", L"Name", L"File system", L"Label", L"Size", L"Used", L"Type / flags" };
     INTN bottom = SH - m - (lh + 8 * S) * 3 - 30 * S;
@@ -315,8 +411,8 @@ VOID GuiDraw(VIEW *v) {
         INTN ty = y + (rh - lh) / 2 - S;
         Text(cx[0], ty, FR, w->Num, C_DIM, cx[1] - cx[0] - 6 * S);
         Text(cx[1], ty, FR, w->Name, fg, cx[2] - cx[1] - 10 * S);
-        if (!w->Free) { INTN d = 10 * S; Round(cx[2], y + (rh - d) / 2, d, d, d / 2, FsColor(w->Fs)); }
-        Text(cx[2] + 16 * S, ty, FR, w->Fs, fg, cx[3] - cx[2] - 22 * S);
+        Icon(cx[2], y + (rh - ICON) / 2, CatIcon[w->Cat < 6 ? w->Cat : 0], w->Free ? C_DIM : FsColor(w->Fs));
+        Text(cx[2] + ICON + 8 * S, ty, FR, w->Fs, fg, cx[3] - cx[2] - ICON - 14 * S);
         Text(cx[3], ty, FR, w->Label, fg, cx[4] - cx[3] - 10 * S);
         Text(cx[4], ty, FR, w->Size, fg, cx[5] - cx[4] - 10 * S);
         if (w->UsedPm != 0xFFFFFFFF) {
@@ -326,7 +422,7 @@ VOID GuiDraw(VIEW *v) {
             INTN f = (INTN)(uw * (UINT64)(w->UsedPm > 1000 ? 1000 : w->UsedPm) / 1000);
             if (f > 0) Round(ux, uy, f, 4 * S, 2 * S, w->UsedPm > 900 ? C_ORANGE : C_ACCENT);
         } else Text(cx[5], ty, FR, w->Used, C_DIM, cx[6] - cx[5] - 10 * S);
-        UINT32 fc = w->Warn ? C_RED : w->Boot ? C_YELLOW : C_DIM;
+        UINT32 fc = w->Warn ? C_RED : w->Boot ? C_YELLOW : w->Pending ? C_ACCENT : C_DIM;
         Text(cx[6], ty, FR, w->Flags, fc, tx + tw - cx[6] - 12 * S);
         Hit(tx, y, tw, rh, UI_ROW, 0, r);
     }
@@ -335,13 +431,24 @@ VOID GuiDraw(VIEW *v) {
     if (v->NPending) {
         CHAR16 t[220]; SPrint(t, sizeof(t), L"%d pending operation%s - nothing is written until you Apply.   Last: %s",
                               v->NPending, v->NPending == 1 ? L"" : L"s", v->Pending[0]);
-        Text(m, y, FR, t, C_YELLOW, SW - 2 * m);
+        Icon(m, y + (lh - ICON) / 2, IC_INFO, C_YELLOW); Text(m + ICON + 8 * S, y, FR, t, C_YELLOW, SW - 2 * m - ICON - 8 * S);
     } else Text(m, y, FR, L"No pending operations.", C_DIM, 0);
     y += lh + 8 * S;
-    if (v->Status[0]) Text(m, y, FR, v->Status, C_RED, SW - 2 * m);
+    if (v->Status[0]) { Icon(m, y + (lh - ICON) / 2, IC_WARN, C_RED); Text(m + ICON + 8 * S, y, FR, v->Status, C_RED, SW - 2 * m - ICON - 8 * S); }
     y += lh + 8 * S;
-    if (v->Msg[0]) Text(m, y, FR, v->Msg[0] == ' ' ? v->Msg + 1 : v->Msg, C_GREEN, SW - 2 * m);
-    CopyMem(Saved, Fb, SW * SH * 4); DimOk = FALSE;
+    if (v->Msg[0]) { Icon(m, y + (lh - ICON) / 2, IC_OK, C_GREEN); Text(m + ICON + 8 * S, y, FR, v->Msg[0] == ' ' ? v->Msg + 1 : v->Msg, C_GREEN, SW - 2 * m - ICON - 8 * S); }
+    /* while dragging: the new size, under the bar */
+    if (Drag && DragRow < v->NRows) {
+        VROW *w = &v->Row[DragRow];
+        CHAR16 now[32], was[32], t[120];
+        GHum((DragEnd - w->S + 1) * v->SectorBytes, now); GHum((w->E - w->S + 1) * v->SectorBytes, was);
+        SPrint(t, sizeof(t), L"New size %s   (now %s)", now, was);
+        INTN tw = TextW(FB, t) + 28 * S, tx2 = DragX - tw / 2, ty2 = bary + bh + 6 * S, h2 = FB->height + 14 * S;
+        if (tx2 < m) tx2 = m; if (tx2 + tw > SW - m) tx2 = SW - m - tw;
+        Round(tx2 + 3 * S, ty2 + 4 * S, tw, h2, 8 * S, P.shadow); Round(tx2, ty2, tw, h2, 8 * S, C_ACCENT);
+        Text(tx2 + 14 * S, ty2 + 7 * S, FB, t, 0xFFFFFF, 0);
+    }
+    if (!Drag) { CopyMem(Saved, Fb, SW * SH * 4); DimOk = FALSE; }
     Present();
 }
 
@@ -383,11 +490,11 @@ static VOID Card(CHAR16 *title, CHAR16 *text, BOOLEAN warn, INTN extra, DBTN *b,
     INTN h = pad + FB->height + 14 * S + (INTN)n * lh + extra + 18 * S + (FR->height + 16 * S) + pad;
     if (h > SH - 20 * S) h = SH - 20 * S;
     INTN x = (SW - w) / 2, y = (SH - h) / 2;
-    Round(x + 4 * S, y + 6 * S, w, h, 14 * S, 0x0A0A0B);
+    Round(x + 4 * S, y + 6 * S, w, h, 14 * S, P.shadow);
     Round(x, y, w, h, 14 * S, C_PANEL);
-    Fill(x, y + 14 * S, 5 * S, h - 28 * S, warn ? C_RED : C_ACCENT);
     INTN yy = y + pad;
-    Text(x + pad, yy, FB, title, C_TEXT, w - 2 * pad);
+    Icon(x + pad, yy + (FB->height - ICON) / 2, warn ? IC_WARN : IC_INFO, warn ? C_RED : C_ACCENT);
+    Text(x + pad + ICON + 10 * S, yy, FB, title, C_TEXT, w - 2 * pad - ICON - 10 * S);
     yy += FB->height + 14 * S;
     for (UINTN i = 0; i < n && yy < y + h - pad; i++, yy += lh) Text(x + pad, yy, FR, WrapBuf[i], C_TEXT, w - 2 * pad);
     *ox = x + pad; *oy = yy; *ow = w - 2 * pad;
@@ -395,7 +502,7 @@ static VOID Card(CHAR16 *title, CHAR16 *text, BOOLEAN warn, INTN extra, DBTN *b,
     for (UINTN i = nb; i-- > 0;) {
         INTN bw = BtnW(b[i].l); bx -= bw;
         Round(bx, by, bw, bh, 7 * S, b[i].danger ? C_RED : b[i].primary ? C_ACCENT : C_PANEL2);
-        TextC(bx + bw / 2, by + 8 * S, FR, b[i].l, C_TEXT);
+        TextC(bx + bw / 2, by + 8 * S, FR, b[i].l, (b[i].danger || b[i].primary) ? 0xFFFFFF : C_TEXT);
         Hit(bx, by, bw, bh, b[i].scan, b[i].key, 0);
         bx -= 10 * S;
     }
@@ -431,7 +538,7 @@ BOOLEAN GuiInput(CHAR16 *title, CHAR16 *text, CHAR16 *buf, UINTN max) {
     for (;;) {
         Card(title, text, FALSE, fh + 12 * S, b, 2, &x, &y, &w);
         y += 8 * S;
-        Round(x, y, w, fh, 6 * S, 0x111113); Frame(x, y, w, fh, S, C_ACCENT);
+        Round(x, y, w, fh, 6 * S, P.field); Frame(x, y, w, fh, S, C_ACCENT);
         INTN tw = Text(x + 10 * S, y + 7 * S, FR, buf, C_TEXT, w - 24 * S);
         Fill(x + 10 * S + tw + S, y + 6 * S, 2 * S, FR->height + 2 * S, C_ACCENT);
         Present();
@@ -454,7 +561,7 @@ int GuiChoose(CHAR16 *title, CHAR16 *text, CHAR16 **items, UINTN n, UINTN def) {
         if (sel >= top + (UINTN)vis) top = sel - vis + 1;
         Card(title, text, FALSE, vis * ih + 12 * S, b, 2, &x, &y, &w);
         y += 6 * S;
-        Round(x, y, w, vis * ih, 6 * S, 0x111113);
+        Round(x, y, w, vis * ih, 6 * S, P.field);
         for (UINTN i = top; i < n && i < top + (UINTN)vis; i++) {
             INTN iy = y + (INTN)(i - top) * ih;
             if (i == sel) Round(x + 3 * S, iy + S, w - 6 * S, ih - 2 * S, 5 * S, C_SELROW);
