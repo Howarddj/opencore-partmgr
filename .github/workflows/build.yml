@@ -1,12 +1,14 @@
 name: Build + test
 
 # Builds PartMgr.efi with gnu-efi, drives it in QEMU/OVMF on real GPT disks (checked afterwards with sgdisk, fsck.vfat,
-# e2fsck, resize2fs) and launches it from an OpenCore picker. A pushed tag v* publishes the tested binary as a release.
+# e2fsck, resize2fs) and launches it from an OpenCore picker. Publishing a release whose tag starts with v (GitHub web
+# UI or API) builds that tag, tests it and attaches the tested binary to the release.
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
+  release:
+    types: [published]
   workflow_dispatch:
 
 env:
@@ -51,7 +53,7 @@ jobs:
             dist/
             test.log
       - name: Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -62,5 +64,6 @@ jobs:
             echo
             echo '```'; cat dist/SHA256SUMS; echo '```'
           } > notes.md
-          gh release create "$GITHUB_REF_NAME" dist/PartMgr.efi dist/tools-entry.plist dist/SHA256SUMS \
-              --title "PartMgr $GITHUB_REF_NAME" --notes-file notes.md
+          TAG=${{ github.event.release.tag_name }}
+          gh release upload "$TAG" dist/PartMgr.efi dist/tools-entry.plist dist/SHA256SUMS --clobber
+          gh release edit "$TAG" --notes-file notes.md

@@ -71,7 +71,6 @@ python3 test/run-tests.py PartMgr.efi OpenCore-1.0.8-RELEASE.zip   # QEMU/OVMF +
 The tests boot it in QEMU with four disks: a GPT disk with FAT32/ext4/swap/NTFS/btrfs, an MBR disk, a blank USB
 disk and the ESP. They drive the UI over the serial console: create + format, delete, grow, retype, rename, undo,
 apply, a new GPT. Then they check the disks with `sgdisk -v`, `fsck.vfat`, `e2fsck` and `resize2fs`, and launch it
-from a real OpenCore 1.0.8 picker. CI runs them on every push, and a `v*` tag publishes the tested binary as a
-release. Test deps: qemu-system-x86, ovmf, mtools, gdisk, dosfstools, e2fsprogs, ntfs-3g, btrfs-progs, fdisk, python pexpect + pyte.
+from a real OpenCore 1.0.8 picker. CI runs them on every push, and publishing a `v*` release attaches the binary CI built and tested. Test deps: qemu-system-x86, ovmf, mtools, gdisk, dosfstools, e2fsprogs, ntfs-3g, btrfs-progs, fdisk, python pexpect + pyte.
 
 MIT licence.
