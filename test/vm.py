@@ -7,7 +7,7 @@ UP, DOWN, RIGHT, LEFT, ESC, ENTER, TAB = '\x1b[A', '\x1b[B', '\x1b[C', '\x1b[D',
 
 
 class VM:
-    def __init__(self, extra_disks=True, cols=160, rows=50, extra=()):
+    def __init__(self, extra_disks=True, cols=160, rows=50, extra=(), kvm=True):
         os.chdir(HERE)
         code = next(p for p in ('/usr/share/OVMF/OVMF_CODE_4M.fd', '/usr/share/OVMF/OVMF_CODE.fd',
                                 '/usr/share/edk2/x64/OVMF_CODE.4m.fd', '/usr/share/edk2-ovmf/x64/OVMF_CODE.fd') if os.path.exists(p))
@@ -21,7 +21,7 @@ class VM:
                      '-device', 'qemu-xhci', '-drive', 'if=none,id=blank,format=raw,file=blank.img',
                      '-device', 'usb-storage,drive=blank']
         args += list(extra)
-        if os.path.exists('/dev/kvm') and os.access('/dev/kvm', os.W_OK): args += ['-enable-kvm']
+        if kvm and os.path.exists('/dev/kvm') and os.access('/dev/kvm', os.W_OK): args += ['-enable-kvm']
         self.p = pexpect.spawn('qemu-system-x86_64', args, encoding='latin-1', timeout=120)
         self.scr = pyte.Screen(cols, rows); self.st = pyte.Stream(self.scr)
 

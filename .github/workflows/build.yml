@@ -14,6 +14,10 @@ on:
 env:
   OC_VERSION: 1.0.8
 
+defaults:
+  run:
+    shell: bash   # -eo pipefail: a failing test isn't hidden by | tee
+
 jobs:
   build:
     runs-on: ubuntu-24.04

@@ -147,7 +147,8 @@ def opencore_session():
     sh(f'truncate -s {128991 * 512} esp.img && mkfs.vfat -F 32 -n OCESP esp.img && mcopy -s -i esp.img {esp}/EFI ::/ && '
        'dd if=esp.img of=boot.img bs=512 seek=2048 conv=notrunc status=none && rm esp.img')
     shutil.rmtree(esp)
-    v = VM(extra_disks=False); v.wait_for('Partition Manager', maxwait=180); v.pump(quiet=2)
+    # OpenCore prints nothing under KVM with QEMU's default CPU model on GitHub's runners: emulate (TCG), as locally
+    v = VM(extra_disks=False, kvm=False); v.wait_for('Partition Manager', maxwait=300); v.pump(quiet=2)
     m = re.search(r'(\d)\. Partition Manager', v.text())
     check(bool(m), 'OpenCore lists "Partition Manager" in its picker', v.text())
     v.keys(m.group(1) if m else '2'); v.wait_for('OpenCore Partition Manager'); v.pump(quiet=2)
