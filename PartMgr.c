@@ -15,7 +15,7 @@
 #include "fs.h"
 #include "ui.h"
 
-#define VERSION L"1.2"
+#define VERSION L"1.3"
 #define MAXDISK 16
 #define MAXOPS  48
 #define MAXROWS 300
@@ -772,12 +772,15 @@ static VOID FsDev(FSDEV *f, FSCTX *x, DISK *d, UINT64 startlba, UINT64 nblocks) 
     ProgLast = 0xFFFFFFFF; ProgWhat[0] = 0;
 }
 static VOID A2U(CHAR16 *o, const char *s, UINTN max) { UINTN i = 0; for (; s[i] && i < max - 1; i++) o[i] = (UINT8)s[i]; o[i] = 0; }
-static int FsKind(FSI *f) {      /* 1 = FAT32, 2 = ext2/3/4: the ones that can be resized here */
+static int FsKind(FSI *f) {      /* 1 = FAT32, 2 = ext2/3/4, 3 = NTFS (grow): the ones that can be resized here */
     if (!f) return 0;
+    if (!StrCmp(f->Fs, L"ntfs")) return 3;
     if (!StrCmp(f->Fs, L"fat32")) return 1;
     if (!StrCmp(f->Fs, L"ext2") || !StrCmp(f->Fs, L"ext3") || !StrCmp(f->Fs, L"ext4")) return 2;
     return 0;
 }
+static int FsProbe(int k, FSDEV *fd, FSRESIZE_INFO *fi) { return k == 1 ? fat32_probe(fd, fi) : k == 2 ? ext4_probe(fd, fi) : ntfs_probe(fd, fi); }
+static int FsResize(int k, FSDEV *fd, u64 n) { return k == 1 ? fat32_resize(fd, n) : k == 2 ? ext4_resize(fd, n) : ntfs_resize(fd, n); }
 static BOOLEAN Orig(DISK *d, UINT32 i, UINT64 *s, UINT64 *e) {
     for (UINT32 j = 0; j < d->On; j++) if (GuidEq(&d->OUniq[j], &E(d, i)->Uniq) && d->OStart[j] == E(d, i)->Start) { *s = d->OStart[j]; *e = d->OEnd[j]; return TRUE; }
     return FALSE;
@@ -905,7 +908,7 @@ static BOOLEAN ResizePrep(DISK *d, RSZ *z) {
         /* this one can be resized with its file system: ask the file-system code what it allows */
         FSDEV fd; FSCTX fx; FSRESIZE_INFO fi;
         FsDev(&fd, &fx, d, os, oe - os + 1); fd.progress = NULL;
-        int r = FsKind(f) == 1 ? fat32_probe(&fd, &fi) : ext4_probe(&fd, &fi);
+        int r = FsProbe(FsKind(f), &fd, &fi);
         if (!r && fi.ok) {
             z->withfs = TRUE;
             z->minb = Up(fi.min_bytes, al * d->Bs);
@@ -937,6 +940,7 @@ static VOID ResizeTo(DISK *d, RSZ *z, UINT64 ne) {
     Push(d, desc);
     e->End = ne;
     if (z->withfs) d->X[z->slot].Flags |= X_FSRESIZE;
+    if (z->withfs && FsKind(f) == 3) StrCpy(Msg, L" Windows will check the NTFS volume once, the next time it starts.");
 }
 /* the end of a partition dragged in the layout bar to sector 'want' */
 static VOID OpResizeTo(DISK *d, UINT64 want) {
@@ -959,7 +963,8 @@ static VOID OpResize(DISK *d) {
     SPrint(txt, sizeof(txt), L"Partition #%d is %s. New size: from %s to %s.\n%s%s%s\nThe start stays where it is. Examples: 100G, 250.5G, max",
            z.slot + 1, c, mn, mx,
            z.withfs ? L"Its " : L"", z.withfs ? f->Fs : L"",
-           z.withfs ? L" file system is resized with it (data is moved as needed)." :
+           z.withfs ? (FsKind(f) == 3 ? L" file system grows with it (NTFS can't be shrunk here yet: use Windows' Disk Management)."
+                                      : L" file system is resized with it (data is moved as needed).") :
            z.why[0] ? z.why : !z.hasfs ? L"" : z.known ? L"Minimum = size of its file system (shrink the file system from its own OS first)."
                                                      : L"Its file system size is unknown, so it can only grow.");
     if (!InputBox(L"Resize", txt, buf, 20)) return;
@@ -1092,7 +1097,7 @@ static VOID OpApply(DISK *d) {
         if (!Used(d, i) || !(d->X[i].Flags & X_FSRESIZE) || !Orig(d, i, &os, &oe) || e->End >= oe) continue;
         FSI *f = Info(d, i); FSDEV fd; FSCTX fx;
         FsDev(&fd, &fx, d, os, oe - os + 1);
-        int r = FsKind(f) == 1 ? fat32_resize(&fd, (e->End - e->Start + 1) * d->Bs) : ext4_resize(&fd, (e->End - e->Start + 1) * d->Bs);
+        int r = FsResize(FsKind(f), &fd, (e->End - e->Start + 1) * d->Bs);
         if (r) { CHAR16 w[200]; A2U(w, fd.err, 200); SPrint(err, sizeof(err), L"shrinking the %s file system of #%d failed: %s", f->Fs, i + 1, w); st = EFI_ABORTED; }
     }
     /* 2. the partition table */
@@ -1105,7 +1110,7 @@ static VOID OpApply(DISK *d) {
         if ((d->X[i].Flags & X_FSRESIZE) && Orig(d, i, &os, &oe) && e->End > oe) {
             FSI *f = Info(d, i); FSDEV fd; FSCTX fx;
             FsDev(&fd, &fx, d, e->Start, e->End - e->Start + 1);
-            int r = FsKind(f) == 1 ? fat32_resize(&fd, len) : ext4_resize(&fd, len);
+            int r = FsResize(FsKind(f), &fd, len);
             if (r) { CHAR16 w[200]; A2U(w, fd.err, 200); SPrint(err, sizeof(err), L"growing the %s file system of #%d failed: %s\n(the partition itself has been resized)", f->Fs, i + 1, w); st = EFI_ABORTED; }
         }
         if (!EFI_ERROR(st) && (d->X[i].Flags & X_WIPE)) {   /* clear old signatures at the start (and a stale GPT/NTFS copy at the end) */

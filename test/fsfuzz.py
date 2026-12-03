@@ -4,7 +4,7 @@ fat32.c / ext4.c as PartMgr.efi). Each round: make a real file system with the s
 random tree (fragmented on purpose, data near the end), resize it (shrink to its minimum, a random shrink, a grow),
 then check it with fsck and compare every file, byte for byte, with what was put in.
 
-  python3 test/fsfuzz.py fat32|ext4 [ROUNDS] [SEED]
+  python3 test/fsfuzz.py fat32|ext4|ntfs [ROUNDS] [SEED]
 """
 import hashlib, os, random, shutil, subprocess, sys, tempfile
 
@@ -137,9 +137,13 @@ def main():
     global fails
     rnd = random.Random(SEED)
     work = tempfile.mkdtemp()
+    if FS == 'ntfs':
+        try: fails += not __import__('ntfsfuzz').refusals(work)
+        except Exception as e: print(f'  refusals: EXCEPTION {e}'); fails += 1
     for i in range(ROUNDS):
         try:
-            good = fat_round(i, rnd, work) if FS == 'fat32' else __import__('ext4fuzz').ext4_round(i, rnd, work)
+            good = fat_round(i, rnd, work) if FS == 'fat32' else __import__('ext4fuzz').ext4_round(i, rnd, work) if FS == 'ext4' \
+                else __import__('ntfsfuzz').ntfs_round(i, rnd, work)
         except Exception as e:
             print(f'  round {i}: EXCEPTION {e}'); good = False
         fails += not good

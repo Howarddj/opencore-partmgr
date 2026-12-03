@@ -41,10 +41,11 @@ jobs:
           cat dist/SHA256SUMS
       - name: File-system resizers, natively against real images
         run: |
-          gcc -DFS_HOST -I. -O1 -g -Wall -fsanitize=address,undefined -o fstest test/fstest.c fat32.c ext4.c fsutil.c
+          gcc -DFS_HOST -I. -O1 -g -Wall -fsanitize=address,undefined -o fstest test/fstest.c fat32.c ext4.c ntfs.c fsutil.c
           export FSTEST=$PWD/fstest MTOOLS_SKIP_CHECK=1
           python3 test/fsfuzz.py fat32 16 ${{ github.run_number }} 2>&1 | tee fsfuzz.log
           sudo -E python3 test/fsfuzz.py ext4 18 ${{ github.run_number }} 2>&1 | tee -a fsfuzz.log
+          sudo -E python3 test/fsfuzz.py ntfs 12 ${{ github.run_number }} 2>&1 | tee -a fsfuzz.log
       - name: Cache OpenCore
         uses: actions/cache@v4
         with:

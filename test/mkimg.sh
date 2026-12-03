@@ -19,7 +19,7 @@ printf '%s\r\n' 'fs0:' "$LOAD" "\\PartMgr.efi ${PMARGS-text}" > startup.nsh; mco
 
 truncate -s 2G data.img
 sgdisk -o -n 1:0:+300M -t 1:0700 -c 1:"Data" -n 2:0:+500M -t 2:8300 -c 2:"arch" -n 3:0:+200M -t 3:8200 -c 3:swap \
-          -n 4:0:+400M -t 4:0700 -c 4:"Windows" -n 5:0:+200M -t 5:8300 -c 5:btr data.img
+          -n 4:0:+400M -t 4:0700 -c 4:"Windows" -n 5:3074048:+200M -t 5:8300 -c 5:btr data.img
 truncate -s $(( $(psize data.img 1) * 512 )) p.img; mkfs.vfat -F 32 -n DATAVOL p.img >/dev/null; echo hello > h.txt; mcopy -i p.img h.txt ::/; rm h.txt; put data.img 1 p.img
 mkdir -p t/docs; echo "an ext4 test file" > t/docs/readme.txt; seq 1 20000 > t/docs/numbers.txt
 truncate -s $(( $(psize data.img 2) * 512 )) p.img; mkfs.ext4 -q -L archroot -d t p.img; rm -rf t; put data.img 2 p.img

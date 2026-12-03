@@ -1,8 +1,8 @@
 # opencore-partmgr: a partition manager inside OpenCore
 
 A GParted-style partition editor that runs from the OpenCore picker, so you can fix partitions before any OS starts:
-create, delete, retype, rename, format and **resize partitions together with their FAT32 or ext2/3/4 file systems**.
-It's one ~260 KB UEFI app in `EFI/OC/Tools`; nothing else goes on the ESP.
+create, delete, retype, rename, format and **resize partitions together with their FAT32 or ext2/3/4 file systems** (and grow NTFS with its partition).
+It's one ~270 KB UEFI app in `EFI/OC/Tools`; nothing else goes on the ESP.
 
 ![The main screen](docs/main.png)
 
@@ -21,6 +21,11 @@ It's one ~260 KB UEFI app in `EFI/OC/Tools`; nothing else goes on the ESP.
   shrinking, data past the new end is moved first (ext4: data, extent trees, inodes and directory entries; FAT32:
   clusters, chains and directory entries). Growing FAT32 enlarges its FAT if it has to. The dialog shows the smallest
   and largest size the file system allows.
+- **Growing NTFS** with its partition: `$Bitmap` and `$BadClus` are extended, the new size goes into the boot sector
+  and its backup (the partition's last sector), and the volume is marked for Windows to check once at its next
+  start, as `ntfsresize` does. It refuses a volume Windows didn't shut down cleanly: hibernated, left by **Fast
+  Startup** (turn it off, or use Restart instead of Shut down), marked dirty, with a journal (`$LogFile`) that isn't
+  clean, and BitLocker. Shrinking NTFS isn't supported yet: shrink it in Windows' Disk Management first.
 - Like GParted, nothing is written until **A**pply. Changes are queued, **U** undoes the last one, and Apply lists
   them all before writing. File systems that shrink are shrunk before the partition table is written; ones that grow
   are grown after it. It writes the primary and backup GPT with correct CRCs. If one copy is damaged, it loads the
@@ -37,10 +42,10 @@ It's one ~260 KB UEFI app in `EFI/OC/Tools`; nothing else goes on the ESP.
 driver: use the keyboard. Help (**H**) shows which pointer it found.
 
 **What it won't do (by design)**
-- **Resize other file systems, or move partitions.** Resizing keeps the start. APFS, HFS+, NTFS, btrfs and XFS
-  partitions can only shrink down to the size of the file system inside (read from its header), so shrink the file
-  system from its own OS first (`diskutil apfs resizeContainer disk0s2 200g`, Windows Disk Management, ...). After
-  growing one of those, grow the file system from its OS (`diskutil apfs resizeContainer disk0s2 0`, ...).
+- **Resize other file systems, or move partitions.** Resizing keeps the start. APFS, HFS+, btrfs and XFS partitions
+  (and NTFS, for a shrink) can only shrink down to the size of the file system inside (read from its header), so
+  shrink the file system from its own OS first (`diskutil apfs resizeContainer disk0s2 200g`, Windows Disk
+  Management, ...). After growing one of those, grow the file system from its OS (`diskutil apfs resizeContainer disk0s2 0`, ...).
 - **Resize an unclean file system.** ext4 that needs journal recovery, has orphan inodes or errors, or uses
   bigalloc / meta_bg / inline_data / ea_inode / mmp / an external journal, and FAT32 marked dirty, are refused with
   the reason (run `e2fsck -f` / `fsck.vfat` first).
@@ -83,15 +88,16 @@ sudo pacman -S gnu-efi        # Debian/Ubuntu: apt install gnu-efi
 make                          # -> PartMgr.efi
 python3 test/run-tests.py PartMgr.efi OpenCore-1.0.8-RELEASE.zip    # QEMU/OVMF end to end
 
-# the file-system code, natively, against real images (same fat32.c / ext4.c as the .efi)
-gcc -DFS_HOST -I. -O1 -fsanitize=address,undefined -o /tmp/fstest test/fstest.c fat32.c ext4.c fsutil.c
+# the file-system code, natively, against real images (same fat32.c / ext4.c / ntfs.c as the .efi)
+gcc -DFS_HOST -I. -O1 -fsanitize=address,undefined -o /tmp/fstest test/fstest.c fat32.c ext4.c ntfs.c fsutil.c
 MTOOLS_SKIP_CHECK=1 python3 test/fsfuzz.py fat32 20      # mkfs.vfat + mtools, fsck.vfat + byte-for-byte compare
 sudo python3 test/fsfuzz.py ext4 18                      # filled by the kernel (loop mount), e2fsck + full compare
+sudo python3 test/fsfuzz.py ntfs 12                      # filled by ntfs-3g, ntfsresize --info + full compare
 ```
 
 - **run-tests.py** boots it in QEMU with four disks (a GPT disk with FAT32/ext4/swap/NTFS/btrfs, an MBR disk, a blank
-  USB disk, the ESP) and drives the text UI over the serial console: create + format, delete, grow ext4 with its file
-  system, shrink FAT32 with its file system, retype, rename, undo, apply, a new GPT; then checks the disks with
+  USB disk, the ESP) and drives the text UI over the serial console: create + format, delete, grow ext4 and NTFS with
+  their file systems, shrink FAT32 with its file system, retype, rename, undo, apply, a new GPT; then checks the disks with
   `sgdisk -v`, `fsck.vfat`, `e2fsck`, `dumpe2fs` and the files. It clicks through the graphical UI with a USB mouse
   (OpenCore's `UsbMouseDxe`), drags a partition's end to resize it, checks the screen in both themes, and launches it from a real OpenCore 1.0.8 picker.
 - **fsfuzz.py** runs random rounds of shrink-to-minimum, random shrinks and grows (including ones that need a bigger
@@ -99,6 +105,11 @@ sudo python3 test/fsfuzz.py ext4 18                      # filled by the kernel 
   without metadata_csum, 1 KiB blocks, no 64bit/flex_bg, 128-byte inodes, few inodes, ext3 and ext2; the kernel fills
   them with fragmented files, deep extent trees (holes, unwritten extents), xattrs, hard links, symlinks, hashed
   directories. Every round must pass fsck and match every file's contents, mode, size, links, xattrs and targets.
+  NTFS covers 512-byte to 64 KiB clusters and 4 KiB sectors, filled by ntfs-3g (fragmented and sparse files, streams,
+  hard links, big directories) and grown by tiny, odd and 12x amounts (a bigger `$Bitmap`); each grow must leave
+  the cluster accounting exact (`ntfsresize --info` checks `$Bitmap` against every runlist), the boot sector and its
+  backup right, the volume marked for checking, all contents equal, and the new space writable. It also checks the
+  refusals: hibernated, Fast Startup, dirty, unclean journal, BitLocker. (Windows' own chkdsk can't run in CI.)
 
 CI runs all of it on every push. When `VERSION` in `PartMgr.c` changes on `main` and the tests pass, CI publishes
 `v<VERSION>` with the binary it built and tested. Test deps:

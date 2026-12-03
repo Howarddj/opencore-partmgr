@@ -73,7 +73,7 @@ def plain_session():
     t = v.text()
     for s in ('DATAVOL', 'archroot', 'swp', 'ntfs', 'btrvol', 'unallocated'):
         check(s in t, f'data disk shows {s}', t)
-    sel(v, 5); v.keys('n'); v.typ(BK * 5 + '100M'); v.keys(ENTER); v.keys(ENTER); v.typ('NewFat'); v.keys(ENTER)
+    sel(v, 6); v.keys('n'); v.typ(BK * 5 + '100M'); v.keys(ENTER); v.keys(ENTER); v.typ('NewFat'); v.keys(ENTER)
     v.keys('y'); v.typ('newvol'); v.keys(ENTER)
     check('fat32*' in v.text() and 'NEWVOL' in v.text(), 'new 100 MiB partition queued with a FAT32 format', v.text())
     sel(v, 3); v.keys('r'); v.typ('300M'); v.keys(ENTER)
@@ -84,11 +84,14 @@ def plain_session():
     check('ext4 file system is resized with it' in v.text(), 'ext4 can be resized with its partition', v.text())
     v.typ('max'); v.keys(ENTER)
     check('700.0 MiB' in v.text() and 'with its ext4' in v.text(), 'ext4 partition (and file system) grown into the freed space', v.text())
-    sel(v, 3); v.keys('t'); v.typ('10'); v.keys(ENTER)
+    sel(v, 4); v.keys('t'); v.typ('10'); v.keys(ENTER)
     sel(v, 0); v.keys('l'); v.typ(BK * 10 + 'Shared'); v.keys(ENTER)
     sel(v, 2); v.keys('f'); v.keys('y'); v.typ('winfat'); v.keys(ENTER)
     v.keys('u'); check('Undone: Format #4' in v.text(), 'undo drops the last operation', v.text())
-    v.keys('f'); v.keys('y'); v.typ('winfat'); v.keys(ENTER)
+    v.keys('r'); check('ntfs file system grows with it' in v.text(), 'NTFS can be grown with its partition', v.text())
+    v.typ('max'); v.keys(ENTER)
+    check('500.0 MiB' in v.text() and 'with its ntfs' in v.text() and 'Windows will check' in v.text(),
+          'NTFS partition (and file system) grown into the free space after it', v.text())
     sel(v, 0); v.keys('r')
     m = re.search(r'New size: from ([0-9.]+ MiB) to', v.text())
     check(bool(m) and 'fat32 file system is resized with it' in v.text(), 'FAT32 offers a shrink with its file system', v.text())
@@ -97,7 +100,7 @@ def plain_session():
     check('7 pending operations' in v.text(), 'seven operations pending', v.text())
     v.keys('a'); check('Apply 7 operations' in v.text(), 'apply lists the operations', v.text())
     v.keys('y'); v.wait_for('Restart now?'); v.keys('n')
-    check('All operations applied' in v.text() and 'WINFAT' in v.text(), 'applied; the disk is re-read', v.text())
+    check('All operations applied' in v.text() and 'Shared' in v.text(), 'applied; the disk is re-read', v.text())
 
     goto(v, 'QEMU HARDDISK')
     v.keys('g'); v.keys('y'); v.keys('n'); v.keys(ENTER); v.typ('1'); v.keys(ENTER); v.typ('ESP2'); v.keys(ENTER)
@@ -112,8 +115,8 @@ def plain_session():
     t = sh('sgdisk -p data.img').stdout
     rows = re.findall(r'^\s+(\d+)\s+(\d+)\s+(\d+)\s+\S+ \S+\s+(\w+)\s+(.*)$', t, re.M)
     want = [('2', '616448', '2050047', '8300', 'arch'),
-            ('4', '2050048', '2869247', '0700', 'Windows'), ('5', '2869248', '3278847', '8302', 'btr'),
-            ('6', '3278848', '3483647', '0700', 'NewFat')]
+            ('4', '2050048', '3074047', '0700', 'Windows'), ('5', '3074048', '3483647', '8302', 'btr'),
+            ('6', '3483648', '3688447', '0700', 'NewFat')]
     check(rows[1:] == want and rows[0][0] == '1' and rows[0][1] == '2048' and int(rows[0][2]) < 616447 and rows[0][4] == 'Shared',
           'data disk: table is exactly what was asked for', t)
     p, info = part('data.img', 1); r = sh(f'fsck.vfat -n {p}'); check(r.returncode == 0, 'shrunk FAT32 passes fsck.vfat', r.stdout + r.stderr)
@@ -124,7 +127,15 @@ def plain_session():
     r = sh(f'dumpe2fs -h {p}'); bc = re.search(r'Block count:\s+(\d+)', r.stdout); bsz = re.search(r'Block size:\s+(\d+)', r.stdout)
     check(bc and int(bc.group(1)) * int(bsz.group(1)) == os.path.getsize(p), 'ext4 file system now fills its grown partition', r.stdout[:300])
     r = sh(f'debugfs -R "cat /docs/readme.txt" {p}'); check('ext4 test file' in r.stdout, 'ext4 still has its files', r.stdout + r.stderr)
-    for n, lab in ((4, 'WINFAT'), (6, 'NEWVOL')):
+    p, _ = part('data.img', 4); b = open(p, 'rb').read(512); sz = os.path.getsize(p)
+    check(int.from_bytes(b[0x28:0x30], 'little') == sz // 512 - 1, 'NTFS file system now fills its grown partition', b[0x28:0x30].hex())
+    with open(p, 'rb') as f: f.seek(sz - 512); bk = f.read(512)
+    check(bk == b, 'NTFS backup boot sector written to the new last sector')
+    r = sh(f'ntfsresize --info --no-progress-bar {p}'); check('scheduled for check' in r.stdout + r.stderr, 'NTFS marked for a Windows check', r.stdout)
+    sh(f'ntfsfix -d {p}'); r = sh(f'ntfsresize --info --force --no-progress-bar {p}')
+    check(r.returncode == 0 and 'failed' not in r.stdout.lower(), 'grown NTFS: cluster accounting exact (ntfsresize --info)', r.stdout + r.stderr)
+    r = sh(f'ntfsinfo -m {p}'); check('Volume Name: WIN' in r.stdout, 'grown NTFS keeps its label', r.stdout[:300])
+    for n, lab in ((6, 'NEWVOL'),):
         p, _ = part('data.img', n); r = sh(f'fsck.vfat -n {p}'); check(r.returncode == 0, f'#{n} FAT32 passes fsck.vfat', r.stdout + r.stderr)
         r = sh(f'fatlabel {p}'); check(r.stdout.strip() == lab, f'#{n} FAT32 label {lab}', r.stdout)
     r = sh('sgdisk -v blank.img'); check('No problems found' in r.stdout, 'blank disk: sgdisk -v finds no problems', r.stdout)

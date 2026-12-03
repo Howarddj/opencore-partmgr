@@ -58,6 +58,10 @@ int fat32_resize(FSDEV *d, u64 new_bytes);
 int ext4_probe(FSDEV *d, FSRESIZE_INFO *inf);
 int ext4_resize(FSDEV *d, u64 new_bytes);
 
+/* ntfs.c (grow only, for now) */
+int ntfs_probe(FSDEV *d, FSRESIZE_INFO *inf);
+int ntfs_resize(FSDEV *d, u64 new_bytes);
+
 /* shared helpers (fsutil.c) */
 u32 crc32c(u32 crc, const void *p, u64 n);   /* Castagnoli, as ext4 uses it (no final inversion) */
 u16 crc16(u16 crc, const void *p, u64 n);    /* ext4 uninit_bg group-descriptor checksum */
