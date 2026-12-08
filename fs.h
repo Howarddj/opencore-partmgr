@@ -58,9 +58,10 @@ int fat32_resize(FSDEV *d, u64 new_bytes);
 int ext4_probe(FSDEV *d, FSRESIZE_INFO *inf);
 int ext4_resize(FSDEV *d, u64 new_bytes);
 
-/* ntfs.c (grow only, for now) */
+/* ntfs.c */
 int ntfs_probe(FSDEV *d, FSRESIZE_INFO *inf);
 int ntfs_resize(FSDEV *d, u64 new_bytes);
+int ntfs_plan(FSDEV *d, u64 new_bytes, u64 *at_least);   /* would a shrink to new_bytes work (nothing written) */
 
 /* shared helpers (fsutil.c) */
 u32 crc32c(u32 crc, const void *p, u64 n);   /* Castagnoli, as ext4 uses it (no final inversion) */

@@ -64,12 +64,62 @@ def populate(mnt, rnd, fill):
                 for j in range(rnd.randrange(50, 400)):
                     f.seek(j * 65536 * rnd.randrange(1, 4)); f.write(rnd.randbytes(rnd.choice([512, 4096, 9000])))
         except OSError: break
+    try:                                          # interleaved appends: files in hundreds of pieces
+        fs_ = [open(os.path.join(mnt, f'frag{k}'), 'wb') for k in range(rnd.randrange(2, 4))]
+        for j in range(rnd.randrange(300, 2000)):
+            f = fs_[j % len(fs_)]; f.write(rnd.randbytes(rnd.choice([512, 4096, 8192, 70000]))); f.flush(); os.fsync(f.fileno())
+        for f in fs_: f.close()
+    except OSError: pass
     big = os.path.join(mnt, 'bigdir'); os.makedirs(big, exist_ok=True)
     try:
         for j in range(rnd.randrange(200, 2500)):
             with open(os.path.join(big, f'entry-with-a-long-name-{j:05d}'), 'wb') as f: f.write(str(j).encode())
     except OSError: pass
-    allf = [os.path.join(dp, n) for dp, dn, fn in os.walk(mnt) for n in fn if 'bigdir' not in dp]
+    mode = rnd.choice(['plain', 'holes', 'mft'])
+    st = os.statvfs(mnt); cs = st.f_frsize
+    if mode == 'holes':                           # a checkerboard of small files, every other one deleted, then big
+        piece = max(2 * cs, 4096)                 # files written into the holes: thousands of runs -> attribute lists
+        hd = os.path.join(mnt, 'holes'); os.makedirs(hd, exist_ok=True); n = 0
+        try:
+            while n < 20000 and shutil.disk_usage(mnt).free > 8 * piece * 64:
+                for _ in range(64):
+                    with open(os.path.join(hd, f'h{n}'), 'wb') as f: f.write(b'h' * piece)
+                    n += 1
+        except OSError: pass
+        for k in range(0, n, 2):
+            try: os.unlink(os.path.join(hd, f'h{k}'))
+            except OSError: pass
+        try:
+            for k in range(2):
+                with open(os.path.join(mnt, f'fragholes{k}'), 'wb') as f:
+                    left = (n // 4) * piece
+                    while left > 0:
+                        w = min(left, 1 << 20); f.write(rnd.randbytes(w)); left -= w
+        except OSError: pass
+        for k in range(1, n, 4):                  # and room to shrink into
+            try: os.unlink(os.path.join(hd, f'h{k}'))
+            except OSError: pass
+    elif mode == 'mft':                           # fill the disk, then make many small files: the MFT grows into
+        fillers = []                              # whatever a deleted filler leaves, in pieces
+        try:
+            while True:
+                p = os.path.join(mnt, f'filler{len(fillers)}')
+                fillers.append(p)
+                with open(p, 'wb') as f: f.write(rnd.randbytes(4 * 1024 * 1024))
+        except OSError: pass
+        k = fails = 0
+        while k < 6000 and fails < 50:
+            try:
+                with open(os.path.join(mnt, f'm{k:05d}-' + 'n' * 100), 'wb') as f: f.write(b'x' * 600)
+                k += 1
+            except OSError:
+                fails += 1
+                if not fillers: break
+                p = fillers.pop(rnd.randrange(len(fillers)))
+                try: os.unlink(p)
+                except OSError: pass
+        for p in fillers: os.unlink(p)            # room to shrink into: the MFT's pieces must move
+    allf = [os.path.join(dp, n) for dp, dn, fn in os.walk(mnt) for n in fn if 'bigdir' not in dp and 'holes' not in dp and not n.startswith('frag')]
     for p in rnd.sample(allf, len(allf) // 3):
         try: os.unlink(p)
         except OSError: pass
@@ -80,6 +130,7 @@ def populate(mnt, rnd, fill):
             with open(os.path.join(mnt, rnd.choice(dirs), f'late{j}'), 'wb') as f:
                 s = rnd.randrange(1, 4_000_000); f.write(rnd.randbytes(s)); written += s
         except OSError: break
+    return mode
 
 
 def snapshot(mnt):
@@ -108,7 +159,8 @@ def check(img, want_clusters):
     """the volume is consistent (cluster accounting) and as big as it should be"""
     r = sh(['ntfsresize', '--info', '--force', '--no-progress-bar', img], check=False)
     out = r.stdout + r.stderr
-    if r.returncode or 'accounting' in out.lower() and 'failed' in out.lower() or 'ERROR' in out:
+    bad = [l for l in out.splitlines() if ('ERROR' in l or 'failed' in l.lower()) and 'Volume is full' not in l]
+    if 'Accounting clusters' not in out or bad or (r.returncode and 'Volume is full' not in out):
         return False, out
     m = sh(['ntfsinfo', '-m', img], check=False).stdout
     got = [int(l.split(':')[1]) for l in m.splitlines() if 'Volume Size in Clusters' in l]
@@ -140,24 +192,55 @@ def ntfs_round(i, rnd, work):
     if os.path.exists(img): os.remove(img)
     with open(img, 'wb') as f: f.truncate(size)
     sh(['mkntfs', '-F', '-Q', '-q'] + opts + [img])
-    with Mount(img, mnt): populate(mnt, rnd, rnd.choice([0.3, 0.6, 0.9]))
+    with Mount(img, mnt): mode = populate(mnt, rnd, rnd.choice([0.3, 0.6, 0.9]))
     with Mount(img, mnt, ro=True): want = snapshot(mnt)
+    if len(want[0]) < 10:                         # ntfs-3g, filling a volume to the brim, rarely loses its root listing
+        print(f'  round {i}: skipped [{name}, {mode}]: ntfs-3g left {len(want[0])} entries after the fill'); return True
     bps = struct.unpack_from('<H', boot(img), 0x0B)[0]
     spc = boot(img)[0x0D]; spc = spc if spc <= 0x80 else 1 << (256 - spc)
     steps = []
-    for kind in rnd.sample(['grow', 'growbig', 'tiny', 'odd'], rnd.randrange(1, 4)):
+    kinds = rnd.sample(['grow', 'growbig', 'tiny', 'odd'], rnd.randrange(0, 3)) + rnd.sample(['shrink', 'shrinkmin', 'shrinktiny'], rnd.randrange(1, 3))
+    rnd.shuffle(kinds)
+    for kind in kinds:
         ok_, fsb, mn, raw = probe(img)
         if not ok_: return fail(i, img, f'[{name}] probe failed {raw}')
         cur = os.path.getsize(img)
-        if kind == 'grow': new = cur + rnd.randrange(1, 300) * MIB
+        if kind.startswith('shrink'):
+            if mn >= cur - spc * bps: steps.append(f'{kind}:skipped(min {mn >> 20}M)'); continue
+            new = mn if kind == 'shrinkmin' else cur - spc * bps if kind == 'shrinktiny' else rnd.randrange(mn, cur)
+            new = max(mn, new // bps * bps) + (bps if new // bps * bps < mn else 0)
+            new = new // bps * bps
+            if new < mn: new += bps
+        elif kind == 'grow': new = cur + rnd.randrange(1, 300) * MIB
         elif kind == 'growbig': new = cur * rnd.choice([3, 6, 12])          # $Bitmap needs more clusters
         elif kind == 'tiny': new = cur + rnd.choice([bps, 4096, spc * bps])  # hardly anything
         else: new = cur + rnd.randrange(1, 200) * MIB + rnd.randrange(1, 4096) * bps   # not cluster-aligned
+        if new < cur:                             # ask first, as PartMgr does before it queues a shrink
+            pr = sh([FSTEST, img, 'ntfs', 'plan', str(new)], check=False)
+            kv = dict(x.split('=') for x in pr.stdout.split() if '=' in x)
+            if kv.get('plan') == '1':
+                steps.append(f'{kind}:{new >> 20}M too fragmented, plan says {int(kv["at_least"]) >> 20}M')
+                new = int(kv['at_least'])
+            elif kv.get('plan') == '-1' and 'too many pieces' in pr.stderr:
+                steps.append(f'{kind}:{new >> 20}M refused by the plan (a file in too many pieces)'); continue
+            elif kv.get('plan') != '0':
+                return fail(i, img, f'[{name}] {" ".join(steps)} plan {new >> 20}M FAILED: {pr.stdout} {pr.stderr.strip()}')
         shutil.copy(img, img + '.before')
-        with open(img, 'r+b') as f: f.truncate(new)
+        if new > cur:
+            with open(img, 'r+b') as f: f.truncate(new)
         r = sh([FSTEST, img, 'ntfs', 'resize', str(new)], check=False)
         steps.append(f'{kind}:{cur >> 20}M->{new >> 20}M')
+        if new < cur and r.returncode == 0:
+            kv = dict(x.split('=') for x in r.stdout.split())
+            steps[-1] += '[' + ' '.join(f'{k}={v}' for k, v in kv.items() if v != '0' and k != 'moved') + f' {int(kv["moved"]) * spc * bps >> 20}M moved]'
+        if r.returncode and 'too many pieces' in r.stderr and new < cur:
+            # a fair refusal (free space too broken up): nothing may have changed
+            if open(img, 'rb').read() != open(img + '.before', 'rb').read():
+                return fail(i, img, f'[{name}] {" ".join(steps)} refused, but the volume CHANGED')
+            steps[-1] += '(refused: too fragmented, unchanged)'; continue
         if r.returncode: return fail(i, img, f'[{name}] {" ".join(steps)} resize FAILED: {r.stderr.strip()}')
+        if new < cur:
+            with open(img, 'r+b') as f: f.truncate(new)
         tsec = new // bps - 1
         b0, b1 = boot(img, 0, bps), boot(img, new - bps, bps)
         if struct.unpack_from('<Q', b0, 0x28)[0] != tsec or b1 != b0:
@@ -182,7 +265,7 @@ def ntfs_round(i, rnd, work):
         except OSError: pass
     ok, out = check(img, (os.path.getsize(img) // bps - 1) // spc)
     if not ok: return fail(i, img, f'[{name}] after {" ".join(steps)} and writing into the new space: check FAILED\n{out[-2500:]}')
-    print(f'  round {i}: ok  [{name}] {len(want[0])} entries; {" ".join(steps)}')
+    print(f'  round {i}: ok  [{name}, {mode}] {len(want[0])} entries; {" ".join(steps)}')
     return True
 
 

@@ -9,3 +9,4 @@ fstest
 test/*.png
 test/*.efi
 test/Shell.efi
+test/ntfs-files.sha

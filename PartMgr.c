@@ -15,7 +15,7 @@
 #include "fs.h"
 #include "ui.h"
 
-#define VERSION L"1.3"
+#define VERSION L"1.4"
 #define MAXDISK 16
 #define MAXOPS  48
 #define MAXROWS 300
@@ -935,6 +935,23 @@ static VOID ResizeTo(DISK *d, RSZ *z, UINT64 ne) {
                L"being written, the %s file system can be damaged. Make sure you have a backup.\nContinue?", f->Fs);
         if (!Ask(L"Resize", txt, A_WARN)) return;
     }
+    UINT64 os, oe;
+    if (z->withfs && ne < e->End && FsKind(f) == 3 && Orig(d, z->slot, &os, &oe)) {
+        /* NTFS: plan the moves now (nothing is written), so a size that can't work is caught before Apply */
+        FSDEV fd; FSCTX fx; u64 at = 0;
+        FsDev(&fd, &fx, d, os, oe - os + 1);
+        int r = ntfs_plan(&fd, (ne - e->Start + 1) * d->Bs, &at);
+        if (r < 0) { CHAR16 w[200]; A2U(w, fd.err, 200); SPrint(txt, sizeof(txt), L"It can't be shrunk to that size:\n%s", w); Note(L"Resize", txt, A_WARN); return; }
+        if (r > 0) {
+            UINT64 al = AlignB(d), n2 = e->Start + Up(divup(at, d->Bs), al) - 1;
+            if (n2 > z->lim) n2 = z->lim;
+            Hum((n2 - e->Start + 1) * d->Bs, mx);
+            SPrint(txt, sizeof(txt), L"The free space is too broken up to move every file below that size (a file's list\n"
+                   L"of pieces would no longer fit its record). It does work at %s.\nShrink to %s instead?", mx, mx);
+            if (!Ask(L"Resize", txt, A_BOX)) return;
+            ne = n2;
+        }
+    }
     CHAR16 desc[160]; Hum(z->curb, c); Hum((ne - e->Start + 1) * d->Bs, mx);
     SPrint(desc, sizeof(desc), L"Resize #%d  %s -> %s%s%s", z->slot + 1, c, mx, z->withfs ? L" with its " : L"", z->withfs ? f->Fs : L"");
     Push(d, desc);
@@ -963,8 +980,7 @@ static VOID OpResize(DISK *d) {
     SPrint(txt, sizeof(txt), L"Partition #%d is %s. New size: from %s to %s.\n%s%s%s\nThe start stays where it is. Examples: 100G, 250.5G, max",
            z.slot + 1, c, mn, mx,
            z.withfs ? L"Its " : L"", z.withfs ? f->Fs : L"",
-           z.withfs ? (FsKind(f) == 3 ? L" file system grows with it (NTFS can't be shrunk here yet: use Windows' Disk Management)."
-                                      : L" file system is resized with it (data is moved as needed).") :
+           z.withfs ? L" file system is resized with it (data is moved as needed)." :
            z.why[0] ? z.why : !z.hasfs ? L"" : z.known ? L"Minimum = size of its file system (shrink the file system from its own OS first)."
                                                      : L"Its file system size is unknown, so it can only grow.");
     if (!InputBox(L"Resize", txt, buf, 20)) return;

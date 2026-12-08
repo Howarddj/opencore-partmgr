@@ -7,7 +7,7 @@ With an OpenCore release zip it also boots OpenCore with PartMgr as a Misc -> To
 install-into-efi.sh sets it up) and launches it from the picker.
 Needs: qemu-system-x86_64, OVMF, sgdisk, mtools, dosfstools, e2fsprogs, ntfs-3g, btrfs-progs, fdisk, python pexpect + pyte.
 """
-import os, plistlib, re, shutil, subprocess, sys, tempfile, time, zipfile
+import hashlib, os, plistlib, re, shutil, subprocess, sys, tempfile, time, zipfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from vm import VM, UP, DOWN, LEFT, ESC, ENTER, TAB
@@ -76,8 +76,8 @@ def plain_session():
     sel(v, 6); v.keys('n'); v.typ(BK * 5 + '100M'); v.keys(ENTER); v.keys(ENTER); v.typ('NewFat'); v.keys(ENTER)
     v.keys('y'); v.typ('newvol'); v.keys(ENTER)
     check('fat32*' in v.text() and 'NEWVOL' in v.text(), 'new 100 MiB partition queued with a FAT32 format', v.text())
-    sel(v, 3); v.keys('r'); v.typ('300M'); v.keys(ENTER)
-    check("can't be smaller than 400.0 MiB" in v.text(), 'shrinking below the NTFS file system size is refused', v.text())
+    sel(v, 3); v.keys('r'); v.typ('50M'); v.keys(ENTER)
+    check(re.search(r"can't be smaller than 1[0-9][0-9]\.[0-9] MiB", v.text()), 'shrinking NTFS below what its files need is refused', v.text())
     v.keys(ENTER)
     sel(v, 2); v.keys('d'); v.keys('y')
     sel(v, 1); v.keys('r')
@@ -88,17 +88,20 @@ def plain_session():
     sel(v, 0); v.keys('l'); v.typ(BK * 10 + 'Shared'); v.keys(ENTER)
     sel(v, 2); v.keys('f'); v.keys('y'); v.typ('winfat'); v.keys(ENTER)
     v.keys('u'); check('Undone: Format #4' in v.text(), 'undo drops the last operation', v.text())
-    v.keys('r'); check('ntfs file system grows with it' in v.text(), 'NTFS can be grown with its partition', v.text())
+    v.keys('r'); check('ntfs file system is resized with it' in v.text(), 'NTFS can be resized with its partition', v.text())
     v.typ('max'); v.keys(ENTER)
     check('500.0 MiB' in v.text() and 'with its ntfs' in v.text() and 'Windows will check' in v.text(),
           'NTFS partition (and file system) grown into the free space after it', v.text())
+    v.keys('r'); v.typ('200M'); v.keys(ENTER)
+    check('Shrinking moves data' in v.text(), 'shrinking NTFS warns about power loss', v.text()); v.keys('y'); v.pump(quiet=3)
+    check('500.0 MiB -> 200.0 MiB with its ntfs' in v.text(), 'NTFS shrink planned (nothing written yet) and queued', v.text())
     sel(v, 0); v.keys('r')
     m = re.search(r'New size: from ([0-9.]+ MiB) to', v.text())
     check(bool(m) and 'fat32 file system is resized with it' in v.text(), 'FAT32 offers a shrink with its file system', v.text())
     v.typ(m.group(1).replace(' MiB', 'M') if m else '280M'); v.keys(ENTER)
     check('Shrinking moves data' in v.text(), 'shrinking warns about power loss', v.text()); v.keys('y')
-    check('7 pending operations' in v.text(), 'seven operations pending', v.text())
-    v.keys('a'); check('Apply 7 operations' in v.text(), 'apply lists the operations', v.text())
+    check('8 pending operations' in v.text(), 'eight operations pending', v.text())
+    v.keys('a'); check('Apply 8 operations' in v.text(), 'apply lists the operations', v.text())
     v.keys('y'); v.wait_for('Restart now?'); v.keys('n')
     check('All operations applied' in v.text() and 'Shared' in v.text(), 'applied; the disk is re-read', v.text())
 
@@ -115,7 +118,7 @@ def plain_session():
     t = sh('sgdisk -p data.img').stdout
     rows = re.findall(r'^\s+(\d+)\s+(\d+)\s+(\d+)\s+\S+ \S+\s+(\w+)\s+(.*)$', t, re.M)
     want = [('2', '616448', '2050047', '8300', 'arch'),
-            ('4', '2050048', '3074047', '0700', 'Windows'), ('5', '3074048', '3483647', '8302', 'btr'),
+            ('4', '2050048', '2459647', '0700', 'Windows'), ('5', '3074048', '3483647', '8302', 'btr'),
             ('6', '3483648', '3688447', '0700', 'NewFat')]
     check(rows[1:] == want and rows[0][0] == '1' and rows[0][1] == '2048' and int(rows[0][2]) < 616447 and rows[0][4] == 'Shared',
           'data disk: table is exactly what was asked for', t)
@@ -128,13 +131,17 @@ def plain_session():
     check(bc and int(bc.group(1)) * int(bsz.group(1)) == os.path.getsize(p), 'ext4 file system now fills its grown partition', r.stdout[:300])
     r = sh(f'debugfs -R "cat /docs/readme.txt" {p}'); check('ext4 test file' in r.stdout, 'ext4 still has its files', r.stdout + r.stderr)
     p, _ = part('data.img', 4); b = open(p, 'rb').read(512); sz = os.path.getsize(p)
-    check(int.from_bytes(b[0x28:0x30], 'little') == sz // 512 - 1, 'NTFS file system now fills its grown partition', b[0x28:0x30].hex())
+    check(int.from_bytes(b[0x28:0x30], 'little') == sz // 512 - 1, 'NTFS file system now fills its shrunk partition', b[0x28:0x30].hex())
     with open(p, 'rb') as f: f.seek(sz - 512); bk = f.read(512)
     check(bk == b, 'NTFS backup boot sector written to the new last sector')
     r = sh(f'ntfsresize --info --no-progress-bar {p}'); check('scheduled for check' in r.stdout + r.stderr, 'NTFS marked for a Windows check', r.stdout)
     sh(f'ntfsfix -d {p}'); r = sh(f'ntfsresize --info --force --no-progress-bar {p}')
-    check(r.returncode == 0 and 'failed' not in r.stdout.lower(), 'grown NTFS: cluster accounting exact (ntfsresize --info)', r.stdout + r.stderr)
-    r = sh(f'ntfsinfo -m {p}'); check('Volume Name: WIN' in r.stdout, 'grown NTFS keeps its label', r.stdout[:300])
+    check('Accounting clusters' in r.stdout and 'failed' not in r.stdout.lower() and 'ERROR' not in r.stdout.replace('Volume is full', ''),
+          'shrunk NTFS: cluster accounting exact (ntfsresize --info)', r.stdout + r.stderr)
+    r = sh(f'ntfsinfo -m {p}'); check('Volume Name: WIN' in r.stdout, 'shrunk NTFS keeps its label', r.stdout[:300])
+    bad = [n for h, n in (l.split() for l in open(os.path.join(HERE, 'ntfs-files.sha')))
+           if hashlib.sha256(subprocess.run(['ntfscat', p, n], capture_output=True).stdout).hexdigest() != h]
+    check(not bad, 'every file on the shrunk NTFS volume is intact', bad)
     for n, lab in ((6, 'NEWVOL'),):
         p, _ = part('data.img', n); r = sh(f'fsck.vfat -n {p}'); check(r.returncode == 0, f'#{n} FAT32 passes fsck.vfat', r.stdout + r.stderr)
         r = sh(f'fatlabel {p}'); check(r.stdout.strip() == lab, f'#{n} FAT32 label {lab}', r.stdout)

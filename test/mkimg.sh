@@ -24,7 +24,11 @@ truncate -s $(( $(psize data.img 1) * 512 )) p.img; mkfs.vfat -F 32 -n DATAVOL p
 mkdir -p t/docs; echo "an ext4 test file" > t/docs/readme.txt; seq 1 20000 > t/docs/numbers.txt
 truncate -s $(( $(psize data.img 2) * 512 )) p.img; mkfs.ext4 -q -L archroot -d t p.img; rm -rf t; put data.img 2 p.img
 truncate -s $(( $(psize data.img 3) * 512 )) p.img; mkswap -q -L swp p.img; put data.img 3 p.img
-truncate -s $(( $(psize data.img 4) * 512 )) p.img; mkntfs -q -F -L WIN p.img >/dev/null 2>&1; put data.img 4 p.img
+truncate -s $(( $(psize data.img 4) * 512 )) p.img; mkntfs -q -F -L WIN p.img >/dev/null 2>&1
+: > ntfs-files.sha                     # files spread over the NTFS volume (ntfscp: no FUSE needed), for the shrink test
+for i in $(seq 1 24); do head -c $(( (i % 5 + 2) * 1048576 + i * 4099 )) /dev/urandom > f.bin; ntfscp -q p.img f.bin /file$i.bin 2>/dev/null
+  echo "$(sha256sum < f.bin | cut -d' ' -f1) /file$i.bin" >> ntfs-files.sha; done; rm -f f.bin
+put data.img 4 p.img
 truncate -s $(( $(psize data.img 5) * 512 )) p.img; mkfs.btrfs -q -L btrvol p.img >/dev/null; put data.img 5 p.img
 
 truncate -s 256M mbr.img; printf 'o\nn\np\n1\n2048\n+100M\nt\nc\nw\n' | fdisk mbr.img >/dev/null 2>&1

@@ -5,6 +5,7 @@
  * Exit 0 = ok; errors on stderr. */
 #define _FILE_OFFSET_BITS 64
 #include "../fs.h"
+extern struct { u64 clusters, attrs, ext, mft, mirr, alist; } ntfs_stats;
 #include <stdio.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -26,6 +27,12 @@ int main(int argc, char **argv) {
                (unsigned long long)i.max_bytes, i.why);
     } else if (!strcmp(argv[3], "resize") && argc > 4) {
         r = nt ? ntfs_resize(&d, strtoull(argv[4], 0, 10)) : ext ? ext4_resize(&d, strtoull(argv[4], 0, 10)) : fat32_resize(&d, strtoull(argv[4], 0, 10));
+        if (nt) printf("moved=%llu attrs=%llu ext=%llu alist=%llu mft=%llu mirr=%llu\n", (unsigned long long)ntfs_stats.clusters,
+                       (unsigned long long)ntfs_stats.attrs, (unsigned long long)ntfs_stats.ext, (unsigned long long)ntfs_stats.alist,
+                       (unsigned long long)ntfs_stats.mft, (unsigned long long)ntfs_stats.mirr);
+    } else if (!strcmp(argv[3], "plan") && argc > 4 && nt) {
+        u64 at = 0; r = ntfs_plan(&d, strtoull(argv[4], 0, 10), &at);
+        printf("plan=%d at_least=%llu\n", r, (unsigned long long)at); if (r > 0) r = 0;
     } else if (!strcmp(argv[3], "mkfs")) {
         char lab[12] = "NO NAME    "; if (argc > 4) for (int i = 0; i < 11 && argv[4][i]; i++) lab[i] = argv[4][i];
         r = fat32_mkfs(&d, 0, lab, 0x12345678);

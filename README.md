@@ -1,8 +1,8 @@
 # opencore-partmgr: a partition manager inside OpenCore
 
 A GParted-style partition editor that runs from the OpenCore picker, so you can fix partitions before any OS starts:
-create, delete, retype, rename, format and **resize partitions together with their FAT32 or ext2/3/4 file systems** (and grow NTFS with its partition).
-It's one ~270 KB UEFI app in `EFI/OC/Tools`; nothing else goes on the ESP.
+create, delete, retype, rename, format and **resize partitions together with their FAT32, ext2/3/4 or NTFS file systems**.
+It's one ~280 KB UEFI app in `EFI/OC/Tools`; nothing else goes on the ESP.
 
 ![The main screen](docs/main.png)
 
@@ -21,11 +21,19 @@ It's one ~270 KB UEFI app in `EFI/OC/Tools`; nothing else goes on the ESP.
   shrinking, data past the new end is moved first (ext4: data, extent trees, inodes and directory entries; FAT32:
   clusters, chains and directory entries). Growing FAT32 enlarges its FAT if it has to. The dialog shows the smallest
   and largest size the file system allows.
-- **Growing NTFS** with its partition: `$Bitmap` and `$BadClus` are extended, the new size goes into the boot sector
-  and its backup (the partition's last sector), and the volume is marked for Windows to check once at its next
-  start, as `ntfsresize` does. It refuses a volume Windows didn't shut down cleanly: hibernated, left by **Fast
-  Startup** (turn it off, or use Restart instead of Shut down), marked dirty, with a journal (`$LogFile`) that isn't
-  clean, and BitLocker. Shrinking NTFS isn't supported yet: shrink it in Windows' Disk Management first.
+- **NTFS**, grown or shrunk with its partition (written from the on-disk format, not ported from ntfs-3g):
+  - Growing extends `$Bitmap` and `$BadClus`.
+  - Shrinking first checks that `$Bitmap` matches every file's runlist exactly (else: run `chkdsk /f`; nothing has
+    been written yet). It plans every move without writing, so a size that can't work is caught when you queue it,
+    not at Apply. Then it moves everything past the new end into free space below it: file data, directories,
+    `$LogFile`, `$MFTMirr`, attribute lists, extension records, and the MFT itself except its first extent.
+  - If the free space is so broken up that a moved file's list of pieces would no longer fit its MFT record, it
+    tells you when you queue the shrink and offers the nearest size that works.
+  - Both write the new size into the boot sector and its backup (the partition's last sector) and mark the volume for
+    Windows to check once at its next start, as `ntfsresize` does.
+  - It refuses a volume Windows didn't shut down cleanly: hibernated, left by **Fast Startup** (turn it off, or use
+    Restart instead of Shut down), marked dirty, a `$LogFile` that isn't clean, and BitLocker (resize those from
+    Windows).
 - Like GParted, nothing is written until **A**pply. Changes are queued, **U** undoes the last one, and Apply lists
   them all before writing. File systems that shrink are shrunk before the partition table is written; ones that grow
   are grown after it. It writes the primary and backup GPT with correct CRCs. If one copy is damaged, it loads the
@@ -43,7 +51,7 @@ driver: use the keyboard. Help (**H**) shows which pointer it found.
 
 **What it won't do (by design)**
 - **Resize other file systems, or move partitions.** Resizing keeps the start. APFS, HFS+, btrfs and XFS partitions
-  (and NTFS, for a shrink) can only shrink down to the size of the file system inside (read from its header), so
+  can only shrink down to the size of the file system inside (read from its header), so
   shrink the file system from its own OS first (`diskutil apfs resizeContainer disk0s2 200g`, Windows Disk
   Management, ...). After growing one of those, grow the file system from its OS (`diskutil apfs resizeContainer disk0s2 0`, ...).
 - **Resize an unclean file system.** ext4 that needs journal recovery, has orphan inodes or errors, or uses
@@ -97,7 +105,7 @@ sudo python3 test/fsfuzz.py ntfs 12                      # filled by ntfs-3g, nt
 
 - **run-tests.py** boots it in QEMU with four disks (a GPT disk with FAT32/ext4/swap/NTFS/btrfs, an MBR disk, a blank
   USB disk, the ESP) and drives the text UI over the serial console: create + format, delete, grow ext4 and NTFS with
-  their file systems, shrink FAT32 with its file system, retype, rename, undo, apply, a new GPT; then checks the disks with
+  their file systems, shrink NTFS (files spread over it, checked afterwards) and FAT32 with theirs, retype, rename, undo, apply, a new GPT; then checks the disks with
   `sgdisk -v`, `fsck.vfat`, `e2fsck`, `dumpe2fs` and the files. It clicks through the graphical UI with a USB mouse
   (OpenCore's `UsbMouseDxe`), drags a partition's end to resize it, checks the screen in both themes, and launches it from a real OpenCore 1.0.8 picker.
 - **fsfuzz.py** runs random rounds of shrink-to-minimum, random shrinks and grows (including ones that need a bigger
@@ -105,10 +113,12 @@ sudo python3 test/fsfuzz.py ntfs 12                      # filled by ntfs-3g, nt
   without metadata_csum, 1 KiB blocks, no 64bit/flex_bg, 128-byte inodes, few inodes, ext3 and ext2; the kernel fills
   them with fragmented files, deep extent trees (holes, unwritten extents), xattrs, hard links, symlinks, hashed
   directories. Every round must pass fsck and match every file's contents, mode, size, links, xattrs and targets.
-  NTFS covers 512-byte to 64 KiB clusters and 4 KiB sectors, filled by ntfs-3g (fragmented and sparse files, streams,
-  hard links, big directories) and grown by tiny, odd and 12x amounts (a bigger `$Bitmap`); each grow must leave
-  the cluster accounting exact (`ntfsresize --info` checks `$Bitmap` against every runlist), the boot sector and its
-  backup right, the volume marked for checking, all contents equal, and the new space writable. It also checks the
+  NTFS covers 512-byte to 64 KiB clusters and 4 KiB sectors, filled by ntfs-3g: fragmented and sparse files, streams,
+  hard links, big directories, files in thousands of pieces (attribute lists, extension records) and an MFT in
+  hundreds of pieces (itself with an attribute list). Rounds mix shrinks (to the minimum, random, tiny) and grows
+  (tiny, odd, 12x). Each must leave the cluster accounting exact (`ntfsresize --info` checks `$Bitmap` against every
+  runlist), the boot sector and its backup right, the volume marked for checking, all contents equal and the new
+  space writable; a shrink the plan refuses must leave the volume byte-for-byte unchanged. It also checks the
   refusals: hibernated, Fast Startup, dirty, unclean journal, BitLocker. (Windows' own chkdsk can't run in CI.)
 
 CI runs all of it on every push. When `VERSION` in `PartMgr.c` changes on `main` and the tests pass, CI publishes
