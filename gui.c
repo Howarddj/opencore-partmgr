@@ -173,6 +173,21 @@ static BOOLEAN Inside(HIT *h) { return Mx >= h->x && Mx < h->x + h->w && My >= h
 /* drag state: the end of the selected partition, by its handle in the layout bar */
 static BOOLEAN Drag; static UINT32 DragRow; static INTN DragX, DragXMin, DragXMax, BarX0, BarW; static UINT64 DragEnd, DragLim;
 UINT64 GuiDragEnd(VOID) { return DragEnd; }
+/* moving: the selected partition dragged along the bar (armed on a press, a move once the pointer travels) */
+#define UI_BAR 0x7F06
+static BOOLEAN MvArm, MvOn; static UINT32 MvRow; static INTN MvX0; static UINT64 MvStart;
+UINT64 GuiMoveStart(VOID) { return MvStart; }
+static VOID MoveDragTo(INTN x) {
+    VIEW *v = Last; VROW *w = &v->Row[MvRow];
+    INT64 ds = (INT64)(x - MvX0) * (INT64)v->DiskSectors / (INT64)BarW;
+    INT64 ns = (INT64)w->S + ds;
+    UINT64 al = v->SectorBytes ? (1 << 20) / v->SectorBytes : 1;
+    if (ns < (INT64)v->MoveLo) ns = (INT64)v->MoveLo;
+    ns = (INT64)(((UINT64)ns + al / 2) / al * al);
+    if (ns < (INT64)v->MoveLo) ns = (INT64)v->MoveLo;
+    if (ns > (INT64)v->MoveHi) ns = (INT64)v->MoveHi;
+    MvStart = (UINT64)ns;
+}
 static UINT64 XToSector(VIEW *v, INTN x) { return (UINT64)(x - BarX0) * v->DiskSectors / (UINT64)BarW; }
 
 static VOID DragTo(INTN x) {
@@ -214,6 +229,18 @@ static BOOLEAN PollPointer(EFI_INPUT_KEY *k) {
         }
     }
     click = b && !Btn; release = !b && Btn; Btn = b;
+    if (MvArm) {
+        if (moved && !MvOn && (Mx - MvX0 > 4 * S || MvX0 - Mx > 4 * S)) MvOn = TRUE;
+        if (MvOn && moved) { MoveDragTo(Mx); GuiDraw(Last); }
+        if (release) {
+            BOOLEAN was = MvOn; MvArm = MvOn = FALSE; ClickRow = MvRow;
+            if (was) GuiDraw(Last);
+            k->ScanCode = was ? UI_MOVE : UI_ROW; k->UnicodeChar = 0;
+            return TRUE;
+        }
+        if (moved && !MvOn) { INTN cx = Mx, cy = My; Mx = ox; My = oy; CursorDraw(FALSE); Mx = cx; My = cy; CursorDraw(TRUE); }
+        return FALSE;
+    }
     if (Drag) {
         if (moved) { DragTo(Mx); GuiDraw(Last); }
         if (release) {
@@ -239,8 +266,12 @@ static BOOLEAN PollPointer(EFI_INPUT_KEY *k) {
             DragTo(Mx); GuiDraw(Last);
             return FALSE;
         }
-        k->ScanCode = Hits[i].scan; k->UnicodeChar = Hits[i].ch;
-        if (Hits[i].scan == UI_ROW) ClickRow = Hits[i].val;
+        if (Hits[i].scan == UI_BAR && Last && Hits[i].val == Last->Sel && Last->CanMove) {
+            MvArm = TRUE; MvOn = FALSE; MvRow = Hits[i].val; MvX0 = Mx; MvStart = Last->Row[MvRow].S;   /* a click, or a move */
+            return FALSE;
+        }
+        k->ScanCode = Hits[i].scan == UI_BAR ? UI_ROW : Hits[i].scan; k->UnicodeChar = Hits[i].ch;
+        if (Hits[i].scan == UI_ROW || Hits[i].scan == UI_BAR) ClickRow = Hits[i].val;
         if (Hits[i].scan == UI_DISK) ClickDisk = Hits[i].val;
         return TRUE;
     }
@@ -339,10 +370,14 @@ VOID GuiDraw(VIEW *v) {
         VROW *w = &v->Row[r];
         INTN x0 = BarX0 + (INTN)(w->S * (UINT64)BarW / v->DiskSectors), x1 = BarX0 + (INTN)((w->E + 1) * (UINT64)BarW / v->DiskSectors);
         if (x1 - x0 < 3 * S) x1 = x0 + 3 * S;
-        BOOLEAN dragging = Drag && r == DragRow;
+        BOOLEAN dragging = Drag && r == DragRow, moving = MvOn && r == MvRow;
         if (dragging) {
             Frame(x0 + S, y + 3 * S, x1 - x0 - 2 * S, bh - 6 * S, S, C_DIM);   /* where it was */
             x1 = DragX;
+        }
+        if (moving) {
+            Frame(x0 + S, y + 3 * S, x1 - x0 - 2 * S, bh - 6 * S, S, C_DIM);
+            INTN nx = BarX0 + (INTN)(MvStart * (UINT64)BarW / v->DiskSectors); x1 += nx - x0; x0 = nx;
         }
         if (!w->Free) {
             UINT32 fc = FsColor(w->Fs);
@@ -362,8 +397,8 @@ VOID GuiDraw(VIEW *v) {
                 Text(lx + ICON + 6 * S, y + (bh - lh) / 2, FR, lab, P.segtext, 0);
             } else if (ICON + 8 * S <= x1 - x0) Icon((x0 + x1 - ICON) / 2, y + (bh - ICON) / 2, CatIcon[w->Cat < 6 ? w->Cat : 0], P.segtext);
         } else if (x1 - x0 > TextW(FR, L"free") + 12 * S) TextC((x0 + x1) / 2, y + (bh - lh) / 2, FR, L"free", C_DIM);
-        Hit(x0, y, x1 - x0, bh, UI_ROW, 0, r);
-        if (r == v->Sel) { sx0 = x0; sx1 = x1; if (!w->Free && v->CanResize) hx = x1; }
+        Hit(x0, y, x1 - x0, bh, UI_BAR, 0, r);
+        if (r == v->Sel) { sx0 = x0; sx1 = x1; if (!w->Free && v->CanResize && !MvOn) hx = x1; }
     }
     if (sx0 >= 0) Frame(sx0, y, sx1 - sx0, bh, 2 * S, C_TEXT);
     if (hx >= 0) {     /* the drag handle on the selected partition's end */
@@ -376,7 +411,8 @@ VOID GuiDraw(VIEW *v) {
     /* toolbar */
     struct { CHAR16 *l; CHAR16 k; BOOLEAN on; INTN ic; } tb[] = {
         { L"New", 'n', v->CanEdit && v->OnFree, IC_NEW }, { L"Delete", 'd', v->CanEdit && v->OnPart, IC_DELETE },
-        { L"Resize", 'r', v->CanEdit && v->OnPart, IC_RESIZE }, { L"Format", 'f', v->CanEdit && v->OnPart, IC_FORMAT },
+        { L"Resize", 'r', v->CanEdit && v->OnPart, IC_RESIZE }, { L"Move", 'm', v->CanMove, IC_MOVE },
+        { L"Format", 'f', v->CanEdit && v->OnPart, IC_FORMAT },
         { L"Type", 't', v->CanEdit && v->OnPart, IC_TYPE }, { L"Name", 'l', v->CanEdit && v->OnPart, IC_NAME },
         { L"Info", 'i', v->NRows > 0, IC_INFO }, { L"New GPT", 'g', TRUE, IC_GPT },
     };
@@ -448,7 +484,17 @@ VOID GuiDraw(VIEW *v) {
         Round(tx2 + 3 * S, ty2 + 4 * S, tw, h2, 8 * S, P.shadow); Round(tx2, ty2, tw, h2, 8 * S, C_ACCENT);
         Text(tx2 + 14 * S, ty2 + 7 * S, FB, t, 0xFFFFFF, 0);
     }
-    if (!Drag) { CopyMem(Saved, Fb, SW * SH * 4); DimOk = FALSE; }
+    if (MvOn && MvRow < v->NRows) {
+        VROW *w = &v->Row[MvRow]; CHAR16 by[32], t[120];
+        UINT64 d = MvStart > w->S ? MvStart - w->S : w->S - MvStart;
+        GHum(d * v->SectorBytes, by);
+        if (d) SPrint(t, sizeof(t), L"Move %s to the %s", by, MvStart < w->S ? L"left" : L"right"); else StrCpy(t, L"Move: where it is now");
+        INTN tw = TextW(FB, t) + 28 * S, cx = BarX0 + (INTN)(MvStart * (UINT64)BarW / v->DiskSectors), tx2 = cx, ty2 = bary + bh + 6 * S, h2 = FB->height + 14 * S;
+        if (tx2 < m) tx2 = m; if (tx2 + tw > SW - m) tx2 = SW - m - tw;
+        Round(tx2 + 3 * S, ty2 + 4 * S, tw, h2, 8 * S, P.shadow); Round(tx2, ty2, tw, h2, 8 * S, C_ACCENT);
+        Text(tx2 + 14 * S, ty2 + 7 * S, FB, t, 0xFFFFFF, 0);
+    }
+    if (!Drag && !MvOn) { CopyMem(Saved, Fb, SW * SH * 4); DimOk = FALSE; }
     Present();
 }
 

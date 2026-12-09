@@ -66,6 +66,10 @@ def _(d, n, im):
     line(d, n, [(3, 12), (21, 12)], 2.2)
     poly(d, n, [(2, 12), (8, 7), (8, 17)]); poly(d, n, [(22, 12), (16, 7), (16, 17)])
     line(d, n, [(12, 4), (12, 20)], 1.6)
+@icon('move')
+def _(d, n, im):
+    rect(d, n, 8, 6, 16, 18, 1.5, outline=True, w=2)
+    poly(d, n, [(1.5, 12), (6, 8), (6, 16)]); poly(d, n, [(22.5, 12), (18, 8), (18, 16)])
 @icon('format')
 def _(d, n, im):
     rect(d, n, 4, 4, 20, 20, 3, outline=True, w=2)

@@ -58,6 +58,9 @@ int fat32_resize(FSDEV *d, u64 new_bytes);
 int ext4_probe(FSDEV *d, FSRESIZE_INFO *inf);
 int ext4_resize(FSDEV *d, u64 new_bytes);
 
+/* after a partition moved: the start sector some file systems keep in their boot sector (fsutil.c) */
+int fs_fix_offset(FSDEV *d, u64 start_lba);
+
 /* ntfs.c */
 int ntfs_probe(FSDEV *d, FSRESIZE_INFO *inf);
 int ntfs_resize(FSDEV *d, u64 new_bytes);

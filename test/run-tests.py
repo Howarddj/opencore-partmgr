@@ -95,13 +95,22 @@ def plain_session():
     v.keys('r'); v.typ('200M'); v.keys(ENTER)
     check('Shrinking moves data' in v.text(), 'shrinking NTFS warns about power loss', v.text()); v.keys('y'); v.pump(quiet=3)
     check('500.0 MiB -> 200.0 MiB with its ntfs' in v.text(), 'NTFS shrink planned (nothing written yet) and queued', v.text())
+    v.keys('m'); v.keys(BK); v.typ('50M'); v.keys(ENTER); v.keys('y')
+    check('Move #4  50.0 MiB to the right' in v.text(), 'shrunk NTFS moved right (overlapping its old place; queued)', v.text())
     sel(v, 0); v.keys('r')
     m = re.search(r'New size: from ([0-9.]+ MiB) to', v.text())
     check(bool(m) and 'fat32 file system is resized with it' in v.text(), 'FAT32 offers a shrink with its file system', v.text())
     v.typ(m.group(1).replace(' MiB', 'M') if m else '280M'); v.keys(ENTER)
     check('Shrinking moves data' in v.text(), 'shrinking warns about power loss', v.text()); v.keys('y')
-    check('8 pending operations' in v.text(), 'eight operations pending', v.text())
-    v.keys('a'); check('Apply 8 operations' in v.text(), 'apply lists the operations', v.text())
+    # move ext4 left into the space the FAT32 shrink frees (overlapping its old place), and btrfs left after NTFS
+    sel(v, 2); v.keys('m')
+    check('of free space before it' in v.text() and 'ext4' in v.text(), 'Move offers the free space before and after the partition', v.text())
+    v.keys(ENTER); check('Moving copies all' in v.text(), 'moving warns that the data is copied', v.text()); v.keys('y')
+    check(re.search(r'Move #2\s+[0-9.]+ MiB to the left', v.text()), 'ext4 partition moved left (queued)', v.text())
+    sel(v, 5); v.keys('m'); v.keys(ENTER); v.keys('y')
+    check('Move #5  250.0 MiB to the left' in v.text(), 'btrfs partition moved left next to NTFS (queued)', v.text())
+    check('11 pending operations' in v.text(), 'eleven operations pending', v.text())
+    v.keys('a'); check('Apply 11 operations' in v.text(), 'apply lists the operations', v.text())
     v.keys('y'); v.wait_for('Restart now?'); v.keys('n')
     check('All operations applied' in v.text() and 'Shared' in v.text(), 'applied; the disk is re-read', v.text())
 
@@ -117,8 +126,9 @@ def plain_session():
     r = sh('sgdisk -v data.img'); check('No problems found' in r.stdout, 'data disk: sgdisk -v finds no problems', r.stdout)
     t = sh('sgdisk -p data.img').stdout
     rows = re.findall(r'^\s+(\d+)\s+(\d+)\s+(\d+)\s+\S+ \S+\s+(\w+)\s+(.*)$', t, re.M)
-    want = [('2', '616448', '2050047', '8300', 'arch'),
-            ('4', '2050048', '2459647', '0700', 'Windows'), ('5', '3074048', '3483647', '8302', 'btr'),
+    s2 = (int(rows[0][2]) + 1 + 2047) // 2048 * 2048 if rows else 0      # ext4 moved left, right after the shrunk FAT32
+    want = [('2', str(s2), str(s2 + 1433600 - 1), '8300', 'arch'),
+            ('4', '2152448', '2562047', '0700', 'Windows'), ('5', '2562048', '2971647', '8302', 'btr'),
             ('6', '3483648', '3688447', '0700', 'NewFat')]
     check(rows[1:] == want and rows[0][0] == '1' and rows[0][1] == '2048' and int(rows[0][2]) < 616447 and rows[0][4] == 'Shared',
           'data disk: table is exactly what was asked for', t)
@@ -126,14 +136,18 @@ def plain_session():
     r = sh(f'mtype -i {p} ::/h.txt'); check(r.stdout.strip() == 'hello', 'shrunk FAT32 still has its file', r.stdout + r.stderr)
     b = open(p, 'rb').read(512); tot = int.from_bytes(b[32:36], 'little') * int.from_bytes(b[11:13], 'little')
     check(tot == os.path.getsize(p), 'FAT32 file system now exactly fills its partition', (tot, os.path.getsize(p)))
-    p, _ = part('data.img', 2); r = sh(f'e2fsck -fn {p}'); check(r.returncode == 0, 'grown ext4 is clean', r.stdout)
+    p, _ = part('data.img', 2); r = sh(f'e2fsck -fn {p}'); check(r.returncode == 0, 'moved and grown ext4 is clean', r.stdout)
     r = sh(f'dumpe2fs -h {p}'); bc = re.search(r'Block count:\s+(\d+)', r.stdout); bsz = re.search(r'Block size:\s+(\d+)', r.stdout)
     check(bc and int(bc.group(1)) * int(bsz.group(1)) == os.path.getsize(p), 'ext4 file system now fills its grown partition', r.stdout[:300])
     r = sh(f'debugfs -R "cat /docs/readme.txt" {p}'); check('ext4 test file' in r.stdout, 'ext4 still has its files', r.stdout + r.stderr)
+    p, _ = part('data.img', 5); r = sh(f'btrfs check --readonly {p}')
+    check(r.returncode == 0, 'moved btrfs passes btrfs check', r.stdout + r.stderr)
+    r = sh(f'blkid -o value -s LABEL {p}'); check(r.stdout.strip() == 'btrvol', 'moved btrfs keeps its label', r.stdout)
     p, _ = part('data.img', 4); b = open(p, 'rb').read(512); sz = os.path.getsize(p)
     check(int.from_bytes(b[0x28:0x30], 'little') == sz // 512 - 1, 'NTFS file system now fills its shrunk partition', b[0x28:0x30].hex())
     with open(p, 'rb') as f: f.seek(sz - 512); bk = f.read(512)
     check(bk == b, 'NTFS backup boot sector written to the new last sector')
+    check(int.from_bytes(b[0x1C:0x20], 'little') == 2152448, 'moved NTFS: its boot sector has the new start (hidden sectors)', b[0x1C:0x20].hex())
     r = sh(f'ntfsresize --info --no-progress-bar {p}'); check('scheduled for check' in r.stdout + r.stderr, 'NTFS marked for a Windows check', r.stdout)
     sh(f'ntfsfix -d {p}'); r = sh(f'ntfsresize --info --force --no-progress-bar {p}')
     check('Accounting clusters' in r.stdout and 'failed' not in r.stdout.lower() and 'ERROR' not in r.stdout.replace('Volume is full', ''),
@@ -219,7 +233,7 @@ def gui_session():
         pos[0] += (dx // steps * steps) * 3 // 4; pos[1] += (dy // steps * steps) * 3 // 4
         time.sleep(0.6)
     btn = lambda down: ev({'type': 'btn', 'data': {'down': down, 'button': 'left'}})
-    moveto(688, 203); btn(True); time.sleep(0.25); btn(False); time.sleep(2)   # the Info button
+    moveto(790, 203); btn(True); time.sleep(0.25); btn(False); time.sleep(2)   # the Info button
     shot2 = os.path.join(HERE, 'gui2.png'); v.shot(shot2)
     a = px(shot2, 100, 720)
     check(a[0] < 0x16 and near(px(shot2, 330, 320), (0x2C, 0x2C, 0x2E)), 'clicking Info with the mouse opens the Info dialog over a dimmed screen', (a, px(shot2, 330, 320)))
@@ -233,6 +247,17 @@ def gui_session():
     shot4 = os.path.join(HERE, 'gui4.png'); v.shot(shot4)
     check(near(px(shot4, 1180, 203), (0x0A, 0x84, 0xFF)) and near(px(shot4, 443, 135), (0x2C, 0x2C, 0x2E)),
           'releasing it queues the resize (Apply is lit, free space after the partition)', (px(shot4, 1180, 203), px(shot4, 443, 135)))
+    v.keys('u'); time.sleep(1.5)
+    # drag the btrfs partition along the bar into the free space before it: a move
+    for _ in range(4): v.keys(DOWN); time.sleep(0.4)
+    time.sleep(1); moveto(990, 150); btn(True); time.sleep(0.5); moveto(900, 150, 10); time.sleep(1)
+    shot5 = os.path.join(HERE, 'gui5.png'); v.shot(shot5)
+    check(near(px(shot5, 873, 184), (0x0A, 0x84, 0xFF)), 'dragging a partition along the bar shows the move', px(shot5, 873, 184))
+    btn(False); time.sleep(4); v.keys('y'); time.sleep(2)
+    shot6 = os.path.join(HERE, 'gui6.png'); v.shot(shot6)
+    check(near(px(shot6, 1030, 135), (0x2C, 0x2C, 0x2E)) and near(px(shot6, 875, 160), (0xFF, 0x9F, 0x0A)) and near(px(shot6, 1180, 203), (0x0A, 0x84, 0xFF)),
+          'releasing it queues the move (btrfs now right after NTFS)', (px(shot6, 1030, 135), px(shot6, 875, 160), px(shot6, 1180, 203)))
+    for f in (shot5, shot6): os.remove(f)
     v.keys('u'); time.sleep(1.5); v.keys('q'); v.pump(quiet=3)
     check('FS0:' in v.text() or 'Shell>' in v.text(), 'Q leaves the GUI and returns to the shell', v.text()[-400:])
     v.close()

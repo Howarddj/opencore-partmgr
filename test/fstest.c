@@ -33,6 +33,8 @@ int main(int argc, char **argv) {
     } else if (!strcmp(argv[3], "plan") && argc > 4 && nt) {
         u64 at = 0; r = ntfs_plan(&d, strtoull(argv[4], 0, 10), &at);
         printf("plan=%d at_least=%llu\n", r, (unsigned long long)at); if (r > 0) r = 0;
+    } else if (!strcmp(argv[3], "moved") && argc > 4) {
+        r = fs_fix_offset(&d, strtoull(argv[4], 0, 10));
     } else if (!strcmp(argv[3], "mkfs")) {
         char lab[12] = "NO NAME    "; if (argc > 4) for (int i = 0; i < 11 && argv[4][i]; i++) lab[i] = argv[4][i];
         r = fat32_mkfs(&d, 0, lab, 0x12345678);

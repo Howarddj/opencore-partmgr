@@ -15,7 +15,7 @@
 #include "fs.h"
 #include "ui.h"
 
-#define VERSION L"1.4"
+#define VERSION L"1.5"
 #define MAXDISK 16
 #define MAXOPS  48
 #define MAXROWS 300
@@ -78,6 +78,7 @@ typedef struct { UINT8 Flags; CHAR8 Label[12]; } ENTX;
 #define X_WIPE  1      /* new partition: clear old signatures on Apply */
 #define X_FAT32 2      /* format FAT32 on Apply */
 #define X_FSRESIZE 4   /* resize the file system with the partition on Apply */
+#define MAXMOVE 32
 typedef struct { UINT8 *Ent; ENTX *X; GPTH Hdr; UINT8 Kind; BOOLEAN Repair, NewTable; } SNAP;
 enum { K_NONE, K_GPT, K_MBR, K_BADGPT };
 
@@ -393,7 +394,7 @@ static VOID AddVolInfo(FSI *f, EFI_GUID *g) {
 static FSI *Info(DISK *d, UINT32 i) {
     if (d->X[i].Flags & (X_WIPE | X_FAT32)) return NULL;
     for (UINT32 j = 0; j < d->On; j++)
-        if (d->OStart[j] == E(d, i)->Start && GuidEq(&d->OUniq[j], &E(d, i)->Uniq)) return &d->OInfo[j];
+        if (GuidEq(&d->OUniq[j], &E(d, i)->Uniq)) return &d->OInfo[j];     /* by GUID: a moved partition keeps its FS */
     return NULL;
 }
 static BOOLEAN IsBoot(DISK *d, UINT32 i) { for (UINT32 k = 0; k < NBoot; k++) if (GuidEq(&E(d, i)->Uniq, &BootGuid[k])) return TRUE; return FALSE; }
@@ -653,6 +654,7 @@ static UINT8 RowCat(VROW *o) {
 }
 
 /* what the main screen shows: built once, drawn by the text UI or the graphical one */
+static BOOLEAN MoveLimits(DISK *d, UINT32 slot, UINT64 *lo, UINT64 *hi);
 static VOID BuildView(VIEW *v) {
     DISK *d = &Disks[Cur]; CHAR16 sz[32], us[32];
     BuildRows(d);
@@ -708,6 +710,7 @@ static VOID BuildView(VIEW *v) {
     v->OnPart = v->NRows && !Rows[Sel].Free; v->OnFree = v->NRows && Rows[Sel].Free;
     v->CanUndo = d->NOps > 0;
     v->CanResize = v->CanEdit && v->OnPart && !Rows[Sel].Free && !IsBoot(d, Rows[Sel].Slot);
+    if (v->CanResize && d->Kind == K_GPT) v->CanMove = MoveLimits(d, Rows[Sel].Slot, &v->MoveLo, &v->MoveHi);
 }
 
 static VOID Draw(VOID) {
@@ -746,8 +749,8 @@ static VOID Draw(VOID) {
     } else At(0, H - 4, A_NORM, pend ? L" Pending operations on another disk (Tab)." : L" No pending operations.", W);
     At(0, H - 3, ATTR(EFI_LIGHTRED, EFI_BLACK), d->Status, W);
     At(0, H - 2, ATTR(EFI_LIGHTGREEN, EFI_BLACK), Msg, W);
-    At(0, H - 1, A_KEYS, W >= 100 ? L" N new  D delete  R resize  T type  L name  F format FAT32  I info  G new GPT  A apply  U undo  H help  Q quit"
-                       : L" N:new D:delete R:resize T:type L:name F:format G:gpt A:apply U:undo H:help Q:quit", W);
+    At(0, H - 1, A_KEYS, W >= 100 ? L" N new  D delete  R resize  M move  T type  L name  F format FAT32  I info  G new GPT  A apply  U undo  H help  Q quit"
+                       : L" N:new D:delete R:resize M:move T:type L:name F:format G:gpt A:apply U:undo H:help Q:quit", W);
 }
 
 
@@ -782,7 +785,8 @@ static int FsKind(FSI *f) {      /* 1 = FAT32, 2 = ext2/3/4, 3 = NTFS (grow): th
 static int FsProbe(int k, FSDEV *fd, FSRESIZE_INFO *fi) { return k == 1 ? fat32_probe(fd, fi) : k == 2 ? ext4_probe(fd, fi) : ntfs_probe(fd, fi); }
 static int FsResize(int k, FSDEV *fd, u64 n) { return k == 1 ? fat32_resize(fd, n) : k == 2 ? ext4_resize(fd, n) : ntfs_resize(fd, n); }
 static BOOLEAN Orig(DISK *d, UINT32 i, UINT64 *s, UINT64 *e) {
-    for (UINT32 j = 0; j < d->On; j++) if (GuidEq(&d->OUniq[j], &E(d, i)->Uniq) && d->OStart[j] == E(d, i)->Start) { *s = d->OStart[j]; *e = d->OEnd[j]; return TRUE; }
+    if (d->X[i].Flags & X_WIPE) return FALSE;
+    for (UINT32 j = 0; j < d->On; j++) if (GuidEq(&d->OUniq[j], &E(d, i)->Uniq)) { *s = d->OStart[j]; *e = d->OEnd[j]; return TRUE; }
     return FALSE;
 }
 
@@ -996,6 +1000,69 @@ static VOID OpResize(DISK *d) {
     ResizeTo(d, &z, ne);
 }
 
+/* where the selected partition may start: from the end of the partition (or table start) before it to where it
+   still ends before the next one; aligned to 1 MiB */
+static BOOLEAN MoveLimits(DISK *d, UINT32 slot, UINT64 *lo, UINT64 *hi) {
+    GPTE *e = E(d, slot); UINT64 len = e->End - e->Start + 1, al = AlignB(d), a = d->Hdr.First, b = d->Hdr.Last;
+    for (UINT32 i = 0; i < d->NEnt; i++) {
+        if (i == slot || !Used(d, i)) continue;
+        GPTE *o = E(d, i);
+        if (o->End < e->Start && o->End + 1 > a) a = o->End + 1;
+        if (o->Start > e->End && o->Start - 1 < b) b = o->Start - 1;
+    }
+    *lo = Up(a, al); if (*lo > e->Start) *lo = e->Start;           /* an unaligned partition may stay where it is */
+    if (b + 1 < len) return FALSE;
+    *hi = (b + 1 - len) / al * al; if (*hi < e->Start) *hi = e->Start;
+    return *hi > *lo || *lo != e->Start;
+}
+static VOID MoveTo(DISK *d, UINT32 slot, UINT64 ns) {
+    GPTE *e = E(d, slot); UINT64 len = e->End - e->Start + 1, os, oe;
+    if (ns == e->Start) { StrCpy(Msg, L" It is already there."); return; }
+    BOOLEAN data = Orig(d, slot, &os, &oe) && !(d->X[slot].Flags & X_FAT32);
+    if (data) {
+        CHAR16 txt[600], sz[32]; Hum((oe - os + 1) * d->Bs, sz);
+        SPrint(txt, sizeof(txt), L"Moving copies all %s of it to its new place when you apply, which takes a while.\n"
+               L"If the power fails or the machine is reset during the copy, the data on it is lost:\n"
+               L"make sure you have a backup.\n\n"
+               L"An OS that starts from this partition may need its boot entry fixed afterwards\n"
+               L"(Windows: Startup Repair; Linux: update GRUB / the EFI entry).\nContinue?", sz);
+        if (!Ask(L"Move", txt, A_WARN)) return;
+    }
+    CHAR16 desc[160], by[32];
+    Hum((ns > e->Start ? ns - e->Start : e->Start - ns) * d->Bs, by);
+    SPrint(desc, sizeof(desc), L"Move #%d  %s to the %s", slot + 1, by, ns < e->Start ? L"left" : L"right");
+    Push(d, desc);
+    e->Start = ns; e->End = ns + len - 1;
+    BuildRows(d); for (UINT32 r = 0; r < NRows; r++) if (!Rows[r].Free && Rows[r].Slot == slot) Sel = r;
+}
+static VOID OpMoveTo(DISK *d, UINT64 want) {         /* the partition dragged to start at sector `want` */
+    if (!Editable(d, TRUE)) return;
+    UINT32 slot = Rows[Sel].Slot; UINT64 lo, hi, al = AlignB(d);
+    if (!NotBoot(d, slot)) return;
+    if (!MoveLimits(d, slot, &lo, &hi)) { StrCpy(Msg, L" There is no free space next to it."); return; }
+    UINT64 ns = (want + al / 2) / al * al;
+    if (ns < lo) ns = lo; if (ns > hi) ns = hi;
+    MoveTo(d, slot, ns);
+}
+static VOID OpMove(DISK *d) {
+    if (!Editable(d, TRUE)) return;
+    UINT32 slot = Rows[Sel].Slot; UINT64 lo, hi, al = AlignB(d);
+    if (!NotBoot(d, slot)) return;
+    GPTE *e = E(d, slot);
+    if (!MoveLimits(d, slot, &lo, &hi)) { Note(L"Move", L"There is no free space before or after this partition to move it into.", A_BOX); return; }
+    CHAR16 b4[32], af[32], txt[500], buf[32] = L"0";
+    Hum((e->Start - lo) * d->Bs, b4); Hum((hi - e->Start) * d->Bs, af);
+    SPrint(txt, sizeof(txt), L"Partition #%d has %s of free space before it and %s after it.\n"
+           L"Free space to leave before it after the move (0 = move it all the way left,\nmax = all the way right). Examples: 0, 200M, 1.5G, max", slot + 1, b4, af);
+    if (!InputBox(L"Move", txt, buf, 20)) return;
+    UINT64 span = (hi - lo) * d->Bs, bytes;
+    if (buf[0] == '0' && !buf[1]) bytes = 0;
+    else { bytes = ParseSize(buf, span); if (!bytes && !(buf[0] == '0')) { Note(L"Move", L"Couldn't read that size.", A_WARN); return; } }
+    if (bytes > span) { CHAR16 mx[32]; Hum(span, mx); SPrint(txt, sizeof(txt), L"There can be at most %s before it.", mx); Note(L"Move", txt, A_WARN); return; }
+    UINT64 ns = lo + Up(bytes / d->Bs, al); if (ns > hi) ns = hi;
+    MoveTo(d, slot, ns);
+}
+
 static VOID OpType(DISK *d) {
     if (!Editable(d, TRUE)) return;
     UINT32 slot = Rows[Sel].Slot; if (!NotBoot(d, slot)) return;
@@ -1097,6 +1164,57 @@ out:
     return st;
 }
 
+/* copy a partition's data to its new place: front to back when it moves left, back to front when it moves right,
+   so an overlap is never read after it has been overwritten */
+static EFI_STATUS MoveData(DISK *d, UINT32 slot, UINT64 from, UINT64 to, UINT64 bytes) {
+    UINTN cl = 16 * MIB; UINT8 *b = NULL;
+    while (!b && cl >= 64 * 1024) { b = AllocatePool(cl); if (!b) cl /= 2; }
+    if (!b) return EFI_OUT_OF_RESOURCES;
+    CHAR8 what[40] = "Moving partition #"; UINTN wl = 18;
+    if (slot + 1 >= 100) what[wl++] = (CHAR8)('0' + (slot + 1) / 100);
+    if (slot + 1 >= 10) what[wl++] = (CHAR8)('0' + (slot + 1) / 10 % 10);
+    what[wl++] = (CHAR8)('0' + (slot + 1) % 10); what[wl] = 0;
+    EFI_STATUS st = EFI_SUCCESS; UINT64 done = 0;
+    while (done < bytes && !EFI_ERROR(st)) {
+        UINT64 n = bytes - done < cl ? bytes - done : cl;
+        UINT64 off = to < from ? done : bytes - done - n;
+        st = Rd(d, from + off, (UINTN)n, b);
+        if (!EFI_ERROR(st)) st = Wr(d, to + off, (UINTN)n, b);
+        done += n;
+        Progress(what, (UINT32)(done * 1000 / bytes));
+    }
+    FreePool(b);
+    return st;
+}
+static EFI_STATUS MoveAll(DISK *d, CHAR16 *err) {
+    UINT32 n = 0, slot[MAXMOVE]; UINT64 from[MAXMOVE], to[MAXMOVE], len[MAXMOVE]; BOOLEAN done[MAXMOVE];
+    for (UINT32 i = 0; i < d->NEnt; i++) {
+        UINT64 os, oe; GPTE *e = E(d, i);
+        if (!Used(d, i) || (d->X[i].Flags & X_FAT32) || !Orig(d, i, &os, &oe) || os == e->Start) continue;
+        if (n == MAXMOVE) { StrCpy(err, L"too many moved partitions at once: apply some first"); return EFI_ABORTED; }
+        UINT64 ol = oe - os + 1, nl = e->End - e->Start + 1;
+        slot[n] = i; from[n] = os * d->Bs; to[n] = e->Start * d->Bs; len[n] = (ol < nl ? ol : nl) * d->Bs; done[n] = FALSE; n++;
+    }
+    for (UINT32 left = n; left;) {
+        UINT32 pick = n;
+        for (UINT32 k = 0; k < n && pick == n; k++) {
+            if (done[k]) continue;
+            BOOLEAN clash = FALSE;     /* would this copy land on another partition's data that hasn't moved yet? */
+            for (UINT32 j = 0; j < n && !clash; j++)
+                if (j != k && !done[j] && to[k] < from[j] + len[j] && from[j] < to[k] + len[k]) clash = TRUE;
+            if (!clash) pick = k;
+        }
+        if (pick == n) { StrCpy(err, L"the moves depend on each other in a circle: apply them one at a time"); return EFI_ABORTED; }
+        EFI_STATUS st = MoveData(d, slot[pick], from[pick], to[pick], len[pick]);
+        if (EFI_ERROR(st)) { SPrint(err, 240, L"read/write error while moving #%d (%r): its data is now partly moved", slot[pick] + 1, st); return st; }
+        FSDEV fd; FSCTX fx;
+        FsDev(&fd, &fx, d, to[pick] / d->Bs, len[pick] / d->Bs);
+        fs_fix_offset(&fd, to[pick] / d->Bs);
+        done[pick] = TRUE; left--;
+    }
+    return EFI_SUCCESS;
+}
+
 static VOID OpApply(DISK *d) {
     if (!d->NOps) { StrCpy(Msg, L" Nothing to apply."); return; }
     CHAR16 t[2048]; UINTN n = 0;
@@ -1110,12 +1228,14 @@ static VOID OpApply(DISK *d) {
     /* 1. file systems that shrink, while their partitions are still the old size */
     for (UINT32 i = 0; !EFI_ERROR(st) && i < d->NEnt; i++) {
         UINT64 os, oe; GPTE *e = E(d, i);
-        if (!Used(d, i) || !(d->X[i].Flags & X_FSRESIZE) || !Orig(d, i, &os, &oe) || e->End >= oe) continue;
+        if (!Used(d, i) || !(d->X[i].Flags & X_FSRESIZE) || !Orig(d, i, &os, &oe) || e->End - e->Start >= oe - os) continue;
         FSI *f = Info(d, i); FSDEV fd; FSCTX fx;
         FsDev(&fd, &fx, d, os, oe - os + 1);
         int r = FsResize(FsKind(f), &fd, (e->End - e->Start + 1) * d->Bs);
         if (r) { CHAR16 w[200]; A2U(w, fd.err, 200); SPrint(err, sizeof(err), L"shrinking the %s file system of #%d failed: %s", f->Fs, i + 1, w); st = EFI_ABORTED; }
     }
+    /* 1b. moved partitions: their data, to the new place (in an order where no copy lands on data still to be moved) */
+    if (!EFI_ERROR(st)) st = MoveAll(d, err);
     /* 2. the partition table */
     if (!EFI_ERROR(st)) { Progress("Writing the partition table", 0); st = WriteGpt(d, err); gptdone = !EFI_ERROR(st); }
     /* 3. file systems that grow into their bigger partitions; new partitions; formats */
@@ -1123,7 +1243,7 @@ static VOID OpApply(DISK *d) {
     for (UINT32 i = 0; !EFI_ERROR(st) && i < d->NEnt; i++) {
         if (!Used(d, i) || !d->X[i].Flags) continue;
         GPTE *e = E(d, i); UINT64 len = (e->End - e->Start + 1) * d->Bs, os, oe;
-        if ((d->X[i].Flags & X_FSRESIZE) && Orig(d, i, &os, &oe) && e->End > oe) {
+        if ((d->X[i].Flags & X_FSRESIZE) && Orig(d, i, &os, &oe) && e->End - e->Start > oe - os) {
             FSI *f = Info(d, i); FSDEV fd; FSCTX fx;
             FsDev(&fd, &fx, d, e->Start, e->End - e->Start + 1);
             int r = FsResize(FsKind(f), &fd, len);
@@ -1166,6 +1286,7 @@ static VOID Help(VOID) {
          L"\n"
          L"N  new partition in the selected free space (1 MiB aligned)\n"
          L"D  delete the partition           R  resize it (the start stays put)\n"
+         L"M  move it into free space before or after it (data is copied on Apply)\n"
          L"T  change its type                L  change its GPT name\n"
          L"F  format it as FAT32             I / Enter  details\n"
          L"G  create a new, empty GPT on the disk\n"
@@ -1175,7 +1296,7 @@ static VOID Help(VOID) {
          L"Nothing is written until you Apply. FAT32 and ext2/3/4 are resized with their\n"
          L"partition (data is moved when shrinking). Other file systems: the partition can\n"
          L"shrink only down to the size of the file system inside (shrink it from its own\n"
-         L"OS first), and growing leaves the file system as it is. Partitions can't be moved.\n"
+         L"OS first), and growing leaves the file system as it is.\n"
          L"Partitions holding OpenCore are protected ([OC]).%s%s",
          Gfx ? L" Click to select; click again for details." : L"", p[0] ? L"\n\n" : L"", p);
     Note(L"Help", t, A_BOX);
@@ -1273,6 +1394,8 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *systab) {
         else if (ch == 'n') OpNew(d);
         else if (ch == 'd' || k.ScanCode == 8 /* Delete */) OpDelete(d);
         else if (ch == 'r') OpResize(d);
+        else if (ch == 'm') OpMove(d);
+        else if (k.ScanCode == UI_MOVE) { UINT32 r = GuiClickRow(); if (r < NRows) { Sel = r; OpMoveTo(d, GuiMoveStart()); } }
         else if (ch == 't') OpType(d);
         else if (ch == 'l') OpName(d);
         else if (ch == 'f') OpFormat(d);

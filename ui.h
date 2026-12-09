@@ -28,7 +28,8 @@ typedef struct {
     CHAR16 Pending[4][160];   /* the last few pending operations */
     CHAR16 Status[160];       /* disk status (red) */
     CHAR16 Msg[160];          /* last action (green) */
-    BOOLEAN CanEdit, OnPart, OnFree, CanUndo, CanResize;
+    BOOLEAN CanEdit, OnPart, OnFree, CanUndo, CanResize, CanMove;
+    UINT64 MoveLo, MoveHi;    /* where the selected partition may start (sectors) */
 } VIEW;
 
 enum { CAT_DATA, CAT_BOOT, CAT_SWAP, CAT_LOCK, CAT_FREE, CAT_UNKNOWN };
@@ -55,4 +56,6 @@ VOID GuiPointerInfo(CHAR16 *out, UINTN size);
 #define UI_DRAG 0x7F03      /* a partition's end was dragged: GuiClickRow() = row, GuiDragEnd() = new last sector */
 #define UI_GRAB 0x7F04      /* internal */
 UINT64 GuiDragEnd(VOID);
+#define UI_MOVE 0x7F05      /* a partition was dragged along the bar: GuiClickRow() = row, GuiMoveStart() = new first sector */
+UINT64 GuiMoveStart(VOID);
 #endif

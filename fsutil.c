@@ -83,3 +83,46 @@ int fs_copy(FSDEV *d, u64 from, u64 to, u64 len) {
 void fs_progress(FSDEV *d, const char *what, u64 done, u64 total) {
     if (d->progress) d->progress(d->ctx, what, total ? (u32)(done * 1000 / total) : 0);
 }
+
+/* ---------------------------------------------------------------- after a partition has moved */
+/* FAT12/16/32 and NTFS keep the partition's first sector ("hidden sectors") in the boot sector, exFAT its
+   "partition offset": set them to the new start (in sectors of the disk), in the backup boot sectors too. */
+static u32 exfat_sum(const u8 *b, u32 n) {
+    u32 c = 0;
+    for (u32 i = 0; i < n; i++) if (i != 106 && i != 107 && i != 112) c = ((c & 1) ? 0x80000000u : 0) + (c >> 1) + b[i];
+    return c;
+}
+int fs_fix_offset(FSDEV *d, u64 start) {
+    u8 *b = fs_alloc(4096 * 12); int r = 0;
+    if (!b) { fs_err(d, "out of memory"); return -1; }
+    if (d->rd(d->ctx, 0, 512, b)) { fs_free(b); fs_err(d, "read error"); return -1; }
+    if (!fs_cmp(b + 3, "EXFAT   ", 8)) {
+        u32 bps = 1u << b[108];
+        if (bps < 512 || bps > 4096 || d->rd(d->ctx, 0, 12 * bps, b)) { fs_free(b); return 0; }
+        p64(b + 0x40, start);
+        u32 c = exfat_sum(b, 11 * bps);
+        for (u32 i = 0; i < bps / 4; i++) p32(b + 11 * bps + 4 * i, c);
+        r = d->wr(d->ctx, 0, 12 * bps, b) || d->wr(d->ctx, 12 * bps, 12 * bps, b);     /* main and backup boot region */
+    } else if (!fs_cmp(b + 3, "NTFS    ", 8)) {
+        u32 bps = g16(b + 0x0B);
+        p32(b + 0x1C, start > 0xFFFFFFFFull ? 0 : (u32)start);
+        r = d->wr(d->ctx, 0, 512, b);
+        u64 bk = g64(b + 0x28) * bps; u8 t[512];
+        if (!r && bps >= 512 && bk + 512 <= d->size && !d->rd(d->ctx, bk, 512, t) && !fs_cmp(t + 3, "NTFS    ", 8)) {
+            p32(t + 0x1C, g32(b + 0x1C)); r = d->wr(d->ctx, bk, 512, t);
+        }
+    } else if (b[510] == 0x55 && b[511] == 0xAA && g16(b + 0x0B) >= 512 && (!fs_cmp(b + 0x36, "FAT", 3) || !fs_cmp(b + 0x52, "FAT32", 5))) {
+        u32 bps = g16(b + 0x0B);
+        p32(b + 0x1C, start > 0xFFFFFFFFull ? 0 : (u32)start);
+        r = d->wr(d->ctx, 0, 512, b);
+        if (!r && !fs_cmp(b + 0x52, "FAT32", 5)) {
+            u32 bk = g16(b + 0x32); u8 t[512];
+            if (bk && bk < 32 && !d->rd(d->ctx, (u64)bk * bps, 512, t) && t[510] == 0x55 && t[511] == 0xAA) {
+                p32(t + 0x1C, g32(b + 0x1C)); r = d->wr(d->ctx, (u64)bk * bps, 512, t);
+            }
+        }
+    }
+    fs_free(b);
+    if (r) fs_err(d, "write error");
+    return r ? -1 : 0;
+}

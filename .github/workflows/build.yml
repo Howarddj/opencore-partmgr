@@ -29,7 +29,7 @@ jobs:
       - name: Tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq gnu-efi qemu-system-x86 ovmf mtools gdisk dosfstools e2fsprogs ntfs-3g btrfs-progs \
+          sudo apt-get install -y -qq gnu-efi qemu-system-x86 ovmf mtools gdisk dosfstools exfatprogs e2fsprogs ntfs-3g btrfs-progs \
               fdisk python3-pexpect python3-pil python3-pip >/dev/null
           pip3 install -q --break-system-packages pyte
           [ -e /dev/kvm ] && sudo chmod 666 /dev/kvm || true
@@ -46,6 +46,7 @@ jobs:
           python3 test/fsfuzz.py fat32 16 ${{ github.run_number }} 2>&1 | tee fsfuzz.log
           sudo -E python3 test/fsfuzz.py ext4 18 ${{ github.run_number }} 2>&1 | tee -a fsfuzz.log
           sudo -E python3 test/fsfuzz.py ntfs 12 ${{ github.run_number }} 2>&1 | tee -a fsfuzz.log
+          bash test/fixoffset.sh $PWD/fstest 2>&1 | tee -a fsfuzz.log
       - name: Cache OpenCore
         uses: actions/cache@v4
         with:
