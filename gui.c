@@ -175,6 +175,7 @@ static BOOLEAN Drag; static UINT32 DragRow; static INTN DragX, DragXMin, DragXMa
 UINT64 GuiDragEnd(VOID) { return DragEnd; }
 /* moving: the selected partition dragged along the bar (armed on a press, a move once the pointer travels) */
 #define UI_BAR 0x7F06
+#define UI_MGRAB 0x7F07
 static BOOLEAN MvArm, MvOn; static UINT32 MvRow; static INTN MvX0; static UINT64 MvStart;
 UINT64 GuiMoveStart(VOID) { return MvStart; }
 static VOID MoveDragTo(INTN x) {
@@ -264,6 +265,10 @@ static BOOLEAN PollPointer(EFI_INPUT_KEY *k) {
             DragXMin = BarX0 + (INTN)((w->S + 1) * (UINT64)BarW / v->DiskSectors) + 2 * S;
             DragXMax = BarX0 + (INTN)((DragLim + 1) * (UINT64)BarW / v->DiskSectors);
             DragTo(Mx); GuiDraw(Last);
+            return FALSE;
+        }
+        if (Hits[i].scan == UI_MGRAB && Last) {       /* the move grip: moving starts at once */
+            MvArm = MvOn = TRUE; MvRow = Hits[i].val; MvX0 = Mx; MvStart = Last->Row[MvRow].S; GuiDraw(Last);
             return FALSE;
         }
         if (Hits[i].scan == UI_BAR && Last && Hits[i].val == Last->Sel && Last->CanMove) {
@@ -406,6 +411,18 @@ VOID GuiDraw(VIEW *v) {
         Round(hxx, hy, hw, hh, 5 * S, 0xFFFFFF); Frame(hxx, hy, hw, hh, S, 0x8E8E93);
         for (INTN k = -1; k <= 1; k++) Fill(hxx + 3 * S, hy + hh / 2 + k * 5 * S, hw - 6 * S, S, 0x8E8E93);
         Hit(hxx - 4 * S, y, hw + 8 * S, bh, UI_GRAB, 0, v->Sel);
+    }
+    if (sx0 >= 0 && v->CanMove && !Drag) {   /* the move grip: a tab under the selected partition, drag it sideways */
+        INTN gw = ICON + 30 * S, gh = ICON + 10 * S, gx = (sx0 + sx1) / 2 - gw / 2, gy = y + bh - gh / 2;
+        Round(gx + S, gy + 2 * S, gw, gh, gh / 2, P.shadow);
+        Round(gx, gy, gw, gh, gh / 2, MvOn ? C_ACCENT : 0xFFFFFF); Frame(gx, gy, gw, gh, S, MvOn ? C_ACCENT : 0x8E8E93);
+        Icon(gx + (gw - ICON) / 2, gy + (gh - ICON) / 2, IC_MOVE, MvOn ? 0xFFFFFF : 0x3A3A3C);
+        Hit(gx - 2 * S, gy, gw + 4 * S, gh, UI_MGRAB, 0, v->Sel);
+    }
+    if (sx0 >= 0 && (v->CanMove || v->CanResize) && !Drag && !MvOn) {
+        CHAR16 *hint = v->CanMove && v->CanResize ? L"Drag the tab under the partition to move it, the handle at its end to resize it"
+                     : v->CanMove ? L"Drag the tab under the partition to move it" : L"Drag the handle at the partition's end to resize it";
+        Text(SW - m - TextW(FR, hint), bary - lh - 10 * S, FR, hint, C_DIM, 0);
     }
     y += bh + 14 * S;
     /* toolbar */

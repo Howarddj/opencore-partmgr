@@ -15,7 +15,7 @@
 #include "fs.h"
 #include "ui.h"
 
-#define VERSION L"1.5"
+#define VERSION L"1.6"
 #define MAXDISK 16
 #define MAXOPS  48
 #define MAXROWS 300

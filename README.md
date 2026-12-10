@@ -9,7 +9,7 @@ It's one ~290 KB UEFI app in `EFI/OC/Tools`; nothing else goes on the ESP.
 
 ![Dragging the end of a partition to resize it](docs/drag.png)
 
-![Dragging a partition along the bar to move it](docs/move.png)
+![Dragging a partition's move tab to move it](docs/move.png)
 
 ![The light theme](docs/light.png)
 
@@ -37,7 +37,7 @@ It's one ~290 KB UEFI app in `EFI/OC/Tools`; nothing else goes on the ESP.
   - It refuses a volume Windows didn't shut down cleanly: hibernated, left by **Fast Startup** (turn it off, or use
     Restart instead of Shut down), marked dirty, a `$LogFile` that isn't clean, and BitLocker (resize those from
     Windows).
-- **Moving partitions** (**M**, or drag a partition along the layout bar) into the free space before or after them, e.g.
+- **Moving partitions** (**M**, or drag the move tab under the selected partition in the layout bar) into the free space before or after them, e.g.
   to join up the free space a shrink leaves. The data is copied to the new place on Apply, overlapping its old place
   if need be, in an order where no copy overwrites data that hasn't moved yet (several moves, shrinks and grows can
   be queued together). Any file system moves, as the data is copied as it is; FAT12/16/32, exFAT and NTFS also get
@@ -50,7 +50,8 @@ It's one ~290 KB UEFI app in `EFI/OC/Tools`; nothing else goes on the ESP.
 - **Graphical UI** with mouse/trackpad support, sized for HiDPI panels (2x above 1900x1150), or a text UI (the
   `text` argument, or when there's no graphics). Every action has a key. Icons for disks (NVMe, SATA, USB, SD),
   partition kinds and actions. **Drag the handle** on the selected partition's end in the layout bar to resize it;
-  the new size shows while you drag and snaps to whole MiB, within what the file system allows.
+  the new size shows while you drag and snaps to whole MiB, within what the file system allows. **Drag the tab** under
+  it (or the partition itself) sideways to move it into free space next to it; a hint above the bar says which can be dragged.
 - **Light or dark**, following OpenCore: OpenCanopy's `Chardonnay` picker variant (or a light
   `DefaultBackgroundColor`) gives the light theme, anything else the dark one. `theme=light` / `theme=dark` overrides.
 
@@ -119,7 +120,7 @@ bash test/fixoffset.sh /tmp/fstest                       # a moved FAT/exFAT/NTF
   their file systems, shrink NTFS (files spread over it, checked afterwards) and FAT32 with theirs, move ext4 left
   (overlapping its old place) and btrfs left, move the shrunk NTFS right (overlapping; its boot sector gets the new start), retype, rename, undo, apply, a new GPT; then checks the disks with
   `sgdisk -v`, `fsck.vfat`, `e2fsck`, `dumpe2fs` and the files. It clicks through the graphical UI with a USB mouse
-  (OpenCore's `UsbMouseDxe`), drags a partition's end to resize it and a partition along the bar to move it, checks the screen in both themes, and launches it from a real OpenCore 1.0.8 picker.
+  (OpenCore's `UsbMouseDxe`), drags a partition's end to resize it and a partition's move tab to move it, checks the screen in both themes, and launches it from a real OpenCore 1.0.8 picker.
 - **fsfuzz.py** runs random rounds of shrink-to-minimum, random shrinks and grows (including ones that need a bigger
   FAT32 FAT or consume ext4's reserved GDT blocks). ext4 covers 9 layouts: default ext4, orphan_file, uninit_bg
   without metadata_csum, 1 KiB blocks, no 64bit/flex_bg, 128-byte inodes, few inodes, ext3 and ext2; the kernel fills

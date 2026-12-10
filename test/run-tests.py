@@ -248,9 +248,11 @@ def gui_session():
     check(near(px(shot4, 1180, 203), (0x0A, 0x84, 0xFF)) and near(px(shot4, 443, 135), (0x2C, 0x2C, 0x2E)),
           'releasing it queues the resize (Apply is lit, free space after the partition)', (px(shot4, 1180, 203), px(shot4, 443, 135)))
     v.keys('u'); time.sleep(1.5)
-    # drag the btrfs partition along the bar into the free space before it: a move
+    # drag the btrfs partition by its move tab into the free space before it
     for _ in range(4): v.keys(DOWN); time.sleep(0.4)
-    time.sleep(1); moveto(990, 150); btn(True); time.sleep(0.5); moveto(900, 150, 10); time.sleep(1)
+    time.sleep(1); shot4m = os.path.join(HERE, 'gui4m.png'); v.shot(shot4m)
+    check(near(px(shot4m, 975, 174), (0xFF, 0xFF, 0xFF)), 'the selected partition shows its move tab', px(shot4m, 975, 174)); os.remove(shot4m)
+    moveto(975, 174); btn(True); time.sleep(0.5); moveto(885, 174, 10); time.sleep(1)
     shot5 = os.path.join(HERE, 'gui5.png'); v.shot(shot5)
     check(near(px(shot5, 873, 184), (0x0A, 0x84, 0xFF)), 'dragging a partition along the bar shows the move', px(shot5, 873, 184))
     btn(False); time.sleep(4); v.keys('y'); time.sleep(2)
